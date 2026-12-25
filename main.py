@@ -2,8 +2,10 @@ from startup import startup
 from image_processing import run_stack_equalization, apply_downsampling, apply_blur, get_statistics, apply_grayscale, apply_inversion
 from depth_processing import load_csv_data, save_csv_data, calculate, generate_report
 from volume_processing import VolumeManager
+from voxel_processing import build_voxel_surface, solid_fraction
 
 import os, sys, shutil, ctypes
+from contextlib import contextmanager
 from pathlib import Path
 
 import pyvista as pv
@@ -1430,9 +1432,6 @@ class VolumeWidget(QWidget):
         self.memory = None
         self.measurement_tool = None
 
-        self.plane_meshes = {}
-        self._last_box_dims = None
-        
         # --- 1. Backend Validado ---
         self.manager = VolumeManager()
         
@@ -1451,12 +1450,11 @@ class VolumeWidget(QWidget):
         
         # Parâmetros do modo voxel
         self.voxel_threshold = 128
-        self.voxel_resolution = 1
-        self.voxel_limit = 500000
+        self.voxel_resolution = 2
+        self.voxel_limit = 2000000
         
         # Cache de voxels
         self.voxel_actor = None
-        self.voxel_mesh = None
         # =======================================================
 
         # --- 2. Interface Gráfica ---
@@ -1507,8 +1505,7 @@ class VolumeWidget(QWidget):
         self.interpolCheck.stateChanged.connect(self.sync_interpol)
 
         self.interpolCombo = QComboBox()
-        self.interpolCombo.addItem("Zoom (Recomendado)", "zoom")
-        self.interpolCombo.addItem("Adaptativo", "adaptive")
+        self.interpolCombo.addItem("Linear (Recomendado)", "adaptive")
         self.interpolCombo.addItem("Cúbico", "cubic")
         self.interpolCombo.setEnabled(False)
         self.interpolCombo.currentTextChanged.connect(self.sync_interpol)
@@ -1558,9 +1555,13 @@ class VolumeWidget(QWidget):
         limit_layout = QHBoxLayout()
         limit_layout.addWidget(QLabel("Limite:"))
         self.limit_spin = QSpinBox()
-        self.limit_spin.setRange(10000, 2000000)
-        self.limit_spin.setSingleStep(50000)
-        self.limit_spin.setValue(500000)
+        self.limit_spin.setRange(10000, 10000000)
+        self.limit_spin.setSingleStep(100000)
+        self.limit_spin.setValue(2000000)
+        self.limit_spin.setSuffix(" faces")
+        self.limit_spin.setToolTip("Máximo de faces na malha. Acima disso, a resolução é reduzida automaticamente.")
+        self.limit_spin.setKeyboardTracking(False)
+        self.limit_spin.valueChanged.connect(self.on_voxel_param_changed)
         limit_layout.addWidget(self.limit_spin)
         voxel_layout.addLayout(limit_layout)
 
@@ -1684,6 +1685,8 @@ class VolumeWidget(QWidget):
             self.manager.set_interpolation(selected_mode)
             self.interpolCheck.setText('ON')
 
+        self.refresh_view()
+
     def create_slider(self, label_text, axis_key):
         lbl = QLabel(f"<b>{label_text}</b>")
         self.slider_layout.addWidget(lbl)
@@ -1722,315 +1725,86 @@ class VolumeWidget(QWidget):
                 self.btn_voxel_mode.setChecked(False)
                 self.toggle_voxel_mode()
         
-        # Atualiza visualização correta
-        if self.visualization_mode == 'planes':
-            self.update_volume_view()
-        else:
-            self.update_voxel_view()
-            self.update_volume_view()
-            print("Visualização 3D sincronizada com o disco.")
+        self.refresh_view()
 
     def update_range(self, value, axis):
         """Atualiza estado interno e redesenha"""
         self.cut_ranges[axis] = value 
-        self.update_volume_view()
+        self.refresh_view()
+
+    def refresh_view(self):
+        """Redesenha o modo de visualização ativo"""
+        if self.visualization_mode == 'voxels':
+            self.update_voxel_view()
+        else:
+            self.update_volume_view()
+
+    @contextmanager
+    def single_render(self):
+        """Agrupa as mudanças de cena do bloco em um único desenho no final."""
+        self.plotter.suppress_rendering = True
+        try:
+            yield
+        finally:
+            self.plotter.suppress_rendering = False
+            self.plotter.render()
+
+    def get_cut_box(self):
+        """
+        Converte os sliders (0 a 100%) para pixels do volume.
+        Retorna ((iz_min, iz_max), (iy_min, iy_max), (ix_min, ix_max)).
+        """
+        d, h, w = self.manager.dims[:3]
+        box = []
+        for axis, size in (('z', int(self.manager.total_z_height)), ('y', h), ('x', w)):
+            low, high = self.cut_ranges[axis]
+            # Garante pelo menos 1 pixel, sem sair do volume
+            start = min(int(low/100 * size), size - 1)
+            end = max(int(high/100 * size), start + 1)
+            box.append((start, end))
+        return tuple(box)
 
     def receive_geometry_data(self, data):
         """Slot: Recebe dados da Aba 2"""
         print("VolumeWidget: Recebendo geometria...")
         self.memory = data
         self.manager.set_layer_data(data)
-        self.update_volume_view()
+        self.refresh_view()
 
     def update_volume_view(self):
         """
-        Versão SEM PISCAR: Atualiza apenas as texturas, mantendo os atores vivos.
-        
-        COMO FUNCIONA:
-        1. Na primeira execução: Cria os 6 planos e salva referências
-        2. Nas próximas: Apenas atualiza as texturas dos planos existentes
-        3. Se dimensões mudarem: Recria tudo (caso raro)
+        Redesenha as 6 faces do volume recortado.
+
+        No espaço 3D o volume fica girado 180° em torno de Y (X e Z invertidos), com
+        a imagem 00 no topo. O modo voxel usa a mesma convenção.
         """
-        
         if self.manager.volume is None: 
             return
 
-        # Desliga renderização temporária para evitar frames parciais
-        self.plotter.pause_render = True
-        
-        try:
-            # 1. Dimensões do Volume
-            total_z_pixels = self.manager.total_z_height
-            d, h, w = self.manager.dims[:3]
-            
-            # 2. Lê Sliders (0 a 100)
-            xm, xM = self.cut_ranges['x']
-            ym, yM = self.cut_ranges['y']
-            zm, zM = self.cut_ranges['z']
+        with self.single_render():
+            self._draw_planes()
 
-            # 3. Converte para índices (com clamping)
-            ix_min = max(0, int(xm/100 * w))
-            ix_max = min(w, int(xM/100 * w))
-            
-            iy_min = max(0, int(ym/100 * h))
-            iy_max = min(h, int(yM/100 * h))
-            
-            iz_min = max(0, int(zm/100 * total_z_pixels))
-            iz_max = min(total_z_pixels, int(zM/100 * total_z_pixels))
-
-            # Garante pelo menos 1 pixel
-            if ix_max <= ix_min: ix_max = ix_min + 1
-            if iy_max <= iy_min: iy_max = iy_min + 1
-            if iz_max <= iz_min: iz_max = iz_min + 1
-
-            # 4. Dimensões da caixa
-            box_w = ix_max - ix_min
-            box_h = iy_max - iy_min
-            box_d = iz_max - iz_min
-
-            # 5. Centro da caixa
-            cx = (ix_min + ix_max) / 2
-            cy = (iy_min + iy_max) / 2
-            cz = (iz_min + iz_max) / 2
-
-            # =================================================================
-            # DECISÃO: CRIAR OU ATUALIZAR?
-            # =================================================================
-            
-            # Verifica se já existem planos criados E se as dimensões não mudaram
-            needs_rebuild = (
-                not hasattr(self, 'plane_meshes') or 
-                not self.plane_meshes or
-                getattr(self, '_last_box_dims', None) != (box_w, box_h, box_d)
-            )
-            
-            if needs_rebuild:
-                # PRIMEIRA VEZ ou MUDANÇA DE DIMENSÃO → Recria tudo
-                self._rebuild_planes(cx, cy, cz, box_w, box_h, box_d)
-            
-            # SEMPRE atualiza texturas (rápido!)
-            self._update_textures(ix_min, ix_max, iy_min, iy_max, iz_min, iz_max, xm, xM, ym, yM, zm, zM)
-            
-            # Salva dimensões para próxima comparação
-            self._last_box_dims = (box_w, box_h, box_d)
-            
-        finally:
-            # Religa renderização
-            self.plotter.pause_render = False
-            self.plotter.render()
-
-# ===================================================================
-# MÉTODO AUXILIAR 1: Criar planos (chamado raramente)
-# ===================================================================
-
-    def _rebuild_planes(self, cx, cy, cz, box_w, box_h, box_d):
-        """
-        Recria todos os 6 planos do zero.
-        Chamado apenas quando:
-        - É a primeira vez
-        - As dimensões da caixa mudaram (usuário moveu os sliders para tamanhos diferentes)
-        """
-        print("Recriando geometria dos planos...")
-        
-        # Remove atores antigos se existirem
-        if hasattr(self, 'actors'):
-            for actor in self.actors.values():
-                self.plotter.remove_actor(actor)
-        
-        self.actors = {}
-        self.plane_meshes = {}
-        
-        # Configuração dos 6 planos
-        planes_config = {
-            'Top': {
-                'center': (cx, cy, cz - box_d/2),
-                'direction': (0, 0, 1),
-                'i_size': box_w,
-                'j_size': box_h
-            },
-            'Bottom': {
-                'center': (cx, cy, cz + box_d/2),
-                'direction': (0, 0, -1),
-                'i_size': box_w,
-                'j_size': box_h
-            },
-            'Left': {
-                'center': (cx + box_w/2, cy, cz),
-                'direction': (-1, 0, 0),
-                'i_size': box_d,
-                'j_size': box_h
-            },
-            'Right': {
-                'center': (cx - box_w/2, cy, cz),
-                'direction': (1, 0, 0),
-                'i_size': box_d,
-                'j_size': box_h
-            },
-            'Front': {
-                'center': (cx, cy + box_h/2, cz),
-                'direction': (0, 1, 0),
-                'i_size': box_d,
-                'j_size': box_w
-            },
-            'Back': {
-                'center': (cx, cy - box_h/2, cz),
-                'direction': (0, -1, 0),
-                'i_size': box_d,
-                'j_size': box_w
-            }
-        }
-        
-        # Cria os planos (sem textura ainda)
-        for name, config in planes_config.items():
-            plane = pv.Plane(
-                center=config['center'],
-                direction=config['direction'],
-                i_size=config['i_size'],
-                j_size=config['j_size']
-            )
-            
-            # Cria textura vazia inicial (1x1 pixel preto)
-            dummy_texture = pv.numpy_to_texture(np.zeros((1, 1, 3), dtype=np.uint8))
-            
-            # Adiciona ao plotter
-            actor = self.plotter.add_mesh(
-                plane,
-                texture=dummy_texture,
-                show_scalar_bar=False,
-                lighting=False,
-                name=name,
-                reset_camera=False
-            )
-            
-            # Salva referências
-            self.actors[name] = actor
-            self.plane_meshes[name] = plane
-
-# ===================================================================
-# MÉTODO AUXILIAR 2: Atualizar texturas (chamado SEMPRE, muito rápido)
-# ===================================================================
-
-    def _update_textures(self, ix_min, ix_max, iy_min, iy_max, iz_min, iz_max, xm, xM, ym, yM, zm, zM):
-        """
-        Atualiza apenas as texturas dos planos existentes.
-        Esta função é RÁPIDA porque não mexe na geometria.
-        """
-        
-        # Configuração de texturas (qual fatia pegar e como processar)
-        texture_config = {
-            'Top': {
-                'slice': ('z', zM),
-                'crop': lambda tex: tex[iy_min:iy_max, ix_min:ix_max],
-                'transform': lambda tex: np.rot90(tex, k=2)
-            },
-            'Bottom': {
-                'slice': ('z', zm),
-                'crop': lambda tex: tex[iy_min:iy_max, ix_min:ix_max],
-                'transform': lambda tex: np.flipud(tex)
-            },
-            'Left': {
-                'slice': ('x', xm),
-                'crop': lambda tex: tex[iz_min:iz_max, iy_min:iy_max],
-                'transform': lambda tex: np.rot90(np.flipud(tex), k=1)
-            },
-            'Right': {
-                'slice': ('x', xM),
-                'crop': lambda tex: tex[iz_min:iz_max, iy_min:iy_max],
-                'transform': lambda tex: np.rot90(tex, k=1)
-            },
-            'Front': {
-                'slice': ('y', yM),
-                'crop': lambda tex: tex[iz_min:iz_max, ix_min:ix_max],
-                'transform': lambda tex: np.rot90(tex, k=1)
-            },
-            'Back': {
-                'slice': ('y', ym),
-                'crop': lambda tex: tex[iz_min:iz_max, ix_min:ix_max],
-                'transform': lambda tex: np.flipud(np.rot90(tex, k=1))
-            }
-        }
-        
-        # Atualiza cada textura
-        for name, config in texture_config.items():
-            if name not in self.actors:
-                continue
-            
-            try:
-                # 1. Pega a fatia
-                axis, pct = config['slice']
-                texture_array = self.manager.get_slice_texture(axis, pct)
-                
-                if texture_array is None or texture_array.size == 0:
-                    continue
-                
-                # 2. Recorta
-                texture_cropped = config['crop'](texture_array)
-                
-                if texture_cropped.size == 0:
-                    continue
-                
-                # 3. Aplica transformação (rotação/flip)
-                texture_final = config['transform'](texture_cropped)
-                
-                # 4. ATUALIZA a textura do ator existente
-                new_texture = pv.numpy_to_texture(texture_final)
-                
-                # CRITICAL: Atualiza a propriedade de textura do ator
-                actor = self.actors[name]
-                actor.SetTexture(new_texture)
-                
-            except Exception as e:
-                print(f"Erro ao atualizar textura {name}: {e}")
-                continue
-
-    def update_volume_view(self):
-        """Versão corrigida com orientações e posições corretas"""
-        if self.manager.volume is None: 
-            return
-
-        self.plotter.pause_render = True
-
+    def _draw_planes(self):
         # 1. Limpeza
         for actor in self.actors.values():
             self.plotter.remove_actor(actor)
         self.actors.clear()
 
-        # 2. Dimensões do Volume
-        total_z_pixels = self.manager.total_z_height
-        d, h, w = self.manager.dims[:3]  # (Depth, Height, Width)
-        
-        # 3. Ler Sliders (0 a 100)
+        # 2. Recorte em pixels do volume
+        (iz_min, iz_max), (iy_min, iy_max), (ix_min, ix_max) = self.get_cut_box()
         xm, xM = self.cut_ranges['x']
         ym, yM = self.cut_ranges['y']
-        zm, zM = self.cut_ranges['z']
 
-        # 4. Converter para índices (com clamping para evitar out of bounds)
-        # X (Largura)
-        ix_min = max(0, int(xm/100 * w))
-        ix_max = min(w, int(xM/100 * w))
-        
-        # Y (Altura da imagem)
-        iy_min = max(0, int(ym/100 * h))
-        iy_max = min(h, int(yM/100 * h))
-        
-        # Z (Espessura física)
-        iz_min = max(0, int(zm/100 * total_z_pixels))
-        iz_max = min(total_z_pixels, int(zM/100 * total_z_pixels))
-
-        # Evita colapso (garante pelo menos 1 pixel)
-        if ix_max <= ix_min: ix_max = ix_min + 1
-        if iy_max <= iy_min: iy_max = iy_min + 1
-        if iz_max <= iz_min: iz_max = iz_min + 1
-
-        # 5. Dimensões da caixa recortada
+        # 3. Dimensões da caixa recortada
         box_w = ix_max - ix_min
         box_h = iy_max - iy_min
         box_d = iz_max - iz_min
 
-        # 6. Centro da caixa no espaço 3D
-        cx = (ix_min + ix_max) / 2
+        # 4. Centro da caixa no espaço 3D (X e Z invertidos)
+        d, h, w = self.manager.dims[:3]
+        cx = w - (ix_min + ix_max) / 2
         cy = (iy_min + iy_max) / 2
-        cz = (iz_min + iz_max) / 2
+        cz = self.manager.total_z_height - (iz_min + iz_max) / 2
 
         # =========================================================================
         # RECORTE DAS TEXTURAS COM ORIENTAÇÕES CORRETAS
@@ -2042,7 +1816,7 @@ class VolumeWidget(QWidget):
         # CORREÇÃO: Topo (z=100) deve estar EM CIMA, Fundo (z=0) deve estar EMBAIXO
         
         # Topo (Z máximo) - AGORA EM CIMA
-        tex_top = self.manager.get_slice_texture('z', zM)
+        tex_top = self.manager.get_layer_at(iz_max - 1)
         if tex_top is not None and tex_top.size > 0:
             tex_top_cropped = tex_top[iy_min:iy_max, ix_min:ix_max]
             
@@ -2059,7 +1833,7 @@ class VolumeWidget(QWidget):
                 planes_config.append(("Top", tex_top_cropped, plane))
 
         # Fundo (Z mínimo) - AGORA EMBAIXO
-        tex_bot = self.manager.get_slice_texture('z', zm)
+        tex_bot = self.manager.get_layer_at(iz_min)
         if tex_bot is not None and tex_bot.size > 0:
             tex_bot_cropped = tex_bot[iy_min:iy_max, ix_min:ix_max]
             
@@ -2171,9 +1945,6 @@ class VolumeWidget(QWidget):
             except Exception as e:
                 print(f"Erro ao renderizar plano {name}: {e}")
                 continue
-        
-        self.plotter.pause_render = False
-        self.plotter.render()
 
 # ====================================================================
 
@@ -2189,8 +1960,8 @@ class VolumeWidget(QWidget):
             self.resolution_spin.setEnabled(True)
             self.limit_spin.setEnabled(True)
             
-            # Atualiza
-            self.update_voxel_view()
+            # Atualiza já com os valores mostrados nos campos
+            self.on_voxel_param_changed()
             
         else:
             # DESATIVANDO
@@ -2222,193 +1993,75 @@ class VolumeWidget(QWidget):
         '''Renderiza voxels'''
         if self.manager.volume is None or not self.manager.is_grayscale:
             return
-        
-        self.plotter.pause_render = True
-        
+
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            # Remove planos
-            for actor in self.actors.values():
-                self.plotter.remove_actor(actor)
-            self.actors.clear()
-            
-            # Remove voxel anterior
-            if self.voxel_actor:
-                self.plotter.remove_actor(self.voxel_actor)
-                self.voxel_actor = None
-            
-            # Lê cortes
-            xm, xM = self.cut_ranges['x']
-            ym, yM = self.cut_ranges['y']
-            zm, zM = self.cut_ranges['z']
-            
-            # Gera mesh
-            QApplication.setOverrideCursor(Qt.WaitCursor)
-            voxel_mesh, stats = self._generate_voxel_mesh(
-                xm, xM, ym, yM, zm, zM,
-                self.voxel_threshold,
-                self.voxel_resolution,
-                self.voxel_limit
-            )
-            QApplication.restoreOverrideCursor()
-            
-            if voxel_mesh is None:
-                self.voxel_info_label.setText("<b style='color:red;'>Nenhum voxel!</b><br>Reduza threshold.")
-                return
-            
-            # Renderiza
-            self.voxel_actor = self.plotter.add_mesh(
-                voxel_mesh,
-                color='white',
-                show_edges=False,
-                lighting=True,
-                reset_camera=False
-            )
-            
-            # Info
-            self.voxel_info_label.setText(
-                f"<b>Voxels:</b> {stats['count']:,}<br>"
-                f"<b>%:</b> {stats['percentage']:.1f}%<br>"
-                f"<small>{stats['message']}</small>"
-            )
-            
+            with self.single_render():
+                self._draw_voxels()
         finally:
-            self.plotter.pause_render = False
-            self.plotter.render()
+            QApplication.restoreOverrideCursor()
 
-    def _generate_voxel_mesh(self, xm, xM, ym, yM, zm, zM, threshold, resolution, max_voxels):
-        """
-        Versão OTIMIZADA com broadcasting NumPy.
-        """
-        d, h, w = self.manager.dims[:3]
-        total_z = self.manager.total_z_height
-        
-        # Índices
-        ix_min = max(0, int(xm/100 * w))
-        ix_max = min(w, int(xM/100 * w))
-        iy_min = max(0, int(ym/100 * h))
-        iy_max = min(h, int(yM/100 * h))
-        iz_min = max(0, int(zm/100 * total_z))
-        iz_max = min(total_z, int(zM/100 * total_z))
-        
-        # Slices
-        slice_min = np.searchsorted(self.manager.z_cumulative, iz_min, side='right')
-        slice_max = np.searchsorted(self.manager.z_cumulative, iz_max, side='right')
-        slice_min = min(slice_min, d-1)
-        slice_max = min(slice_max, d-1)
-        
-        if slice_max <= slice_min:
-            slice_max = slice_min + 1
-        
-        # Lista para acumular coordenadas
-        all_coords = []
-        
-        for slice_idx in range(slice_min, slice_max):
-            # Recorta imagem
-            img_slice = self.manager.volume[slice_idx, iy_min:iy_max, ix_min:ix_max]
-            
-            # Threshold + downsample
-            if resolution > 1:
-                img_slice = img_slice[::resolution, ::resolution]
-            
-            mask_2d = img_slice >= threshold
-            
-            # Pixels que passaram
-            pixels_yx = np.argwhere(mask_2d)
-            
-            if len(pixels_yx) == 0:
-                continue
-            
-            # Geometria da camada
-            z_start = self.manager.z_starts[slice_idx]
-            z_size = self.manager.z_thicknesses[slice_idx]
-            
-            # Voxels em Z
-            num_z = max(1, int(z_size / resolution))
-            z_positions = np.arange(num_z) * resolution + z_start
-            
-            # Broadcasting mágico do NumPy!
-            # Cria grade (num_pixels, num_z_voxels)
-            num_pixels = len(pixels_yx)
-            
-            # Expande pixels para cada Z
-            y_coords = np.repeat(pixels_yx[:, 0], num_z) * resolution + iy_min
-            x_coords = np.repeat(pixels_yx[:, 1], num_z) * resolution + ix_min
-            z_coords = np.tile(z_positions, num_pixels)
-            
-            # Empilha [z, y, x]
-            coords = np.column_stack([z_coords, y_coords, x_coords])
-            all_coords.append(coords)
-        
-        if not all_coords:
+    def _draw_voxels(self):
+        # Remove planos
+        for actor in self.actors.values():
+            self.plotter.remove_actor(actor)
+        self.actors.clear()
+
+        # Remove voxel anterior
+        if self.voxel_actor:
+            self.plotter.remove_actor(self.voxel_actor)
+            self.voxel_actor = None
+
+        voxel_mesh, stats = self._generate_voxel_mesh()
+
+        if voxel_mesh is None:
+            self.voxel_info_label.setText("<b style='color:red;'>Nenhum voxel!</b><br>Reduza threshold.")
+            return
+
+        self.voxel_actor = self.plotter.add_mesh(
+            voxel_mesh,
+            color='white',
+            show_edges=False,
+            lighting=True,
+            reset_camera=False
+        )
+
+        message = f"Voxel de {stats['resolution']} px"
+        if stats['resolution'] > self.voxel_resolution:
+            message += f" (reduzida de {self.voxel_resolution} px para caber no limite)"
+
+        self.voxel_info_label.setText(
+            f"<b>Acima do threshold:</b> {stats['solid']:.2%}<br>"
+            f"<b>Abaixo (ex.: poros escuros):</b> {1 - stats['solid']:.2%}<br>"
+            f"<b>Faces:</b> {stats['faces']:,}<br>"
+            f"<small>{message}</small>"
+        )
+
+    def _generate_voxel_mesh(self):
+        """Gera a malha dos voxels do recorte atual. Retorna (mesh, stats)."""
+        box = self.get_cut_box()
+        z_edges = np.concatenate([[0], self.manager.z_cumulative])
+
+        surface = build_voxel_surface(
+            self.manager.volume, z_edges, box,
+            self.voxel_threshold, self.voxel_resolution, self.voxel_limit
+        )
+        if surface is None:
             return None, None
-        
-        # Concatena tudo
-        all_coords = np.vstack(all_coords)
-        total_visible = len(all_coords)
-        
-        # Limita
-        if total_visible > max_voxels:
-            indices = np.random.choice(total_visible, max_voxels, replace=False)
-            all_coords = all_coords[indices]
-            used = max_voxels
-            msg = f"Limitado: {max_voxels:,}/{total_visible:,}"
-        else:
-            used = total_visible
-            msg = "Todos renderizados"
-        
-        # Cria mesh
-        voxel_mesh = self._create_voxel_poly(all_coords, resolution)
-        
+
+        points, quads, resolution = surface
+
+        # Mesma orientação do modo de planos (X e Z invertidos)
+        points[:, 0] = self.manager.dims[2] - points[:, 0]
+        points[:, 2] = self.manager.total_z_height - points[:, 2]
+
         stats = {
-            'count': used,
-            'total': total_visible,
-            'percentage': 100.0,
-            'message': msg
+            'solid': solid_fraction(self.manager.volume, z_edges, box, self.voxel_threshold),
+            'faces': len(quads),
+            'resolution': resolution
         }
-        
-        return voxel_mesh, stats
+        return pv.PolyData.from_regular_faces(points, quads), stats
 
-    def _adjust_voxel_z(self, coords, resolution, slice_offset):
-        coords_adj = coords.copy().astype(float)
-        
-        for i, slice_idx in enumerate(coords[:, 0]):
-            real_slice = int(slice_idx * resolution) + slice_offset
-            
-            if real_slice >= len(self.manager.z_starts):
-                real_slice = len(self.manager.z_starts) - 1
-            
-            # USA z_starts (CORREÇÃO)
-            z_start = self.manager.z_starts[real_slice]
-            thickness = self.manager.z_thicknesses[real_slice]
-            
-            # Centraliza
-            coords_adj[i, 0] = z_start + thickness / 2.0
-        
-        coords_adj[:, 1] *= resolution
-        coords_adj[:, 2] *= resolution
-        
-        return coords_adj
-
-    def _create_voxel_poly(self, coords, size):
-        '''Cria PolyData de voxels'''
-        cube = pv.Cube(bounds=(
-            -size/2, size/2,
-            -size/2, size/2,
-            -size/2, size/2
-        ))
-        
-        cubes = []
-        for z, y, x in coords:
-            c = cube.copy()
-            c.translate([x, y, z], inplace=True)
-            cubes.append(c)
-        
-        combined = cubes[0]
-        for c in cubes[1:]:
-            combined = combined.merge(c)
-        
-        return combined
-    
     def on_scale_changed(self):
         """Atualiza o scale_manager quando valores mudam"""
         self.scale_manager.set_scale(
@@ -2537,7 +2190,7 @@ if __name__ == "__main__":
         # Define um ID único para o app. Pode ser qualquer string no formato 'empresa.produto.subproduto.versao'
         myappid = 'zoehler.rec3d.visualizer.2.1' 
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(myappid)
-    except ImportError:
+    except (ImportError, AttributeError):
         pass # Se não for Windows, ignora
     # -----------------------------------------------------------------------
 
