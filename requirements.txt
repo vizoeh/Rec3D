@@ -4,5 +4,5 @@ PyQt5
 pyvistaqt
 superqt
 scipy
-csv
-cv2
+opencv-python-headless
+pillow

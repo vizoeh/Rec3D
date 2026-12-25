@@ -8,3 +8,6 @@ You can put the images on */image_stack/* directly, or put them in */image_stack
 ## Depth Data
 In "**depth.csv**", you can find a csv file containing two columns: name and depth. The column "*name*" is functionally useless, it's purpose is to help organize and check if all different depths are correct. The column "*depth*" must be filled with float or integers numbers, that will later be converted to integers by multiplying each depth by a factor (you can change the factor *fac* in **csv_reader.py**).\
 The depth function **relative** to the top-most number, associated with image 00, which means that each subsequent number must be **lesser than the previous**.
+
+## Documentation
+[Correções e benchmarks de dezembro de 2026](docs/correcoes-2026-12.md)
