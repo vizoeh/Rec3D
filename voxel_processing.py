@@ -4,9 +4,14 @@ Geração da malha do modo voxel.
 Cada pixel acima do threshold vira um bloco com a espessura real da sua camada.
 Só as faces na fronteira entre sólido e vazio entram na malha: as internas nunca
 são visíveis e, em amostras densas, são a grande maioria.
+
+A versão em C++ (voxel_native.py) é usada quando está disponível. A versão em NumPy, abaixo,
+dá a mesma malha: serve de reserva e de referência nos testes.
 """
 
 import numpy as np
+
+import voxel_native
 
 # Eixos da máscara (z, y, x) -> os dois eixos que varrem a face, na ordem que
 # deixa a normal apontando para o sentido positivo do eixo.
@@ -22,13 +27,15 @@ def solid_fraction(volume, z_edges, box, threshold):
     """
     layers, edges, (y0, y1), (x0, x1) = _clip_layers(z_edges, box)
     thickness = np.diff(edges)
-    counts = np.array([
-        np.count_nonzero(volume[i, y0:y1, x0:x1] >= threshold) for i in layers
-    ])
+    if voxel_native.supports(volume):
+        counts = voxel_native.count_solid(volume, layers, (y0, y1), (x0, x1), threshold)
+    else:
+        counts = np.array([np.count_nonzero(volume[i, y0:y1, x0:x1] >= threshold) for i in layers])
     return float((counts * thickness).sum() / ((y1 - y0) * (x1 - x0) * thickness.sum()))
 
 
-def build_voxel_surface(volume, z_edges, box, threshold, resolution=1, max_faces=2_000_000):
+def build_voxel_surface(volume, z_edges, box, threshold, resolution=1, max_faces=2_000_000,
+                        merge=False):
     """
     Monta a superfície dos voxels sólidos.
 
@@ -40,29 +47,47 @@ def build_voxel_surface(volume, z_edges, box, threshold, resolution=1, max_faces
         resolution: tamanho do voxel no plano da imagem, em px
         max_faces: se a malha passar disso, a resolução é reduzida até caber.
             Nenhum voxel é sorteado ou descartado.
+        merge: une faces vizinhas em retângulos, para desenhar mais rápido. A superfície é a
+            mesma, mas os vértices não coincidem todos: não use para exportar. A versão em
+            NumPy ignora este pedido.
 
     Returns:
         (points, quads, resolution) com pontos (N, 3) em x, y, z, faces (M, 4) e
         a resolução efetivamente usada; ou None se nada passar do threshold.
     """
     layers, edges_z, (y0, y1), (x0, x1) = _clip_layers(z_edges, box)
-    region = volume[layers[0]:layers[-1] + 1, y0:y1, x0:x1]
+    native = voxel_native.supports(volume)
+    region = _pick(volume, layers)[:, y0:y1, x0:x1]
 
     while True:
-        solid = region[:, ::resolution, ::resolution] >= threshold
-        if not solid.any():
-            return None
-        boundaries = [_boundary(solid, axis) for axis in range(3)]
-        n_faces = sum(np.count_nonzero(b) for b in boundaries)
-        if n_faces <= max_faces or max(solid.shape[1:]) == 1:
+        ny, nx = (-(-size // resolution) for size in region.shape[1:])
+        edges = (
+            edges_z,
+            np.minimum(y0 + resolution * np.arange(ny + 1), y1),
+            np.minimum(x0 + resolution * np.arange(nx + 1), x1),
+        )
+        smallest = max(ny, nx) == 1     # Não há como reduzir mais
+        if native:
+            points = voxel_native.build_faces(volume, layers, y0, x0, edges, threshold, resolution, merge,
+                                              np.inf if smallest else max_faces)
+        else:
+            points = _build_faces(region[:, ::resolution, ::resolution] >= threshold, edges,
+                                  np.inf if smallest else max_faces)
+        if not isinstance(points, int):
             break
         resolution += 1
 
-    edges = (
-        edges_z,
-        np.minimum(y0 + resolution * np.arange(solid.shape[1] + 1), y1),
-        np.minimum(x0 + resolution * np.arange(solid.shape[2] + 1), x1),
-    )
+    if not len(points):
+        return None
+    return points, np.arange(len(points)).reshape(-1, 4), resolution
+
+
+def _build_faces(solid, edges, max_faces):
+    """Mesma função de voxel_native.build_faces, em NumPy e sem unir faces."""
+    boundaries = [_boundary(solid, axis) for axis in range(3)]
+    n_faces = sum(int(np.count_nonzero(b)) for b in boundaries)
+    if n_faces > max_faces:
+        return n_faces
 
     points = np.empty((n_faces, 4, 3), dtype=np.float32)
     start = 0
@@ -89,17 +114,26 @@ def build_voxel_surface(volume, z_edges, box, threshold, resolution=1, max_faces
         block[:, :, 2 - v] = edges[v][corners_v]
         start = end
 
-    quads = np.arange(n_faces * 4).reshape(-1, 4)
-    return points.reshape(-1, 3), quads, resolution
+    return points.reshape(-1, 3)
 
 
 def _clip_layers(z_edges, box):
-    """Camadas que tocam o recorte e as fronteiras delas, limitadas a ele."""
+    """
+    Camadas que tocam o recorte e as fronteiras delas, limitadas a ele.
+    Uma camada de espessura 0 não ocupa espaço e fica de fora.
+    """
     (z0, z1), y_range, x_range = box
     z_edges = np.asarray(z_edges)
-    layers = np.nonzero((z_edges[1:] > z0) & (z_edges[:-1] < z1))[0]
-    edges = np.clip(z_edges[layers[0]:layers[-1] + 2], z0, z1)
+    layers = np.nonzero((z_edges[1:] > z0) & (z_edges[:-1] < z1) & (np.diff(z_edges) > 0))[0]
+    edges = np.clip(np.append(z_edges[layers], z_edges[layers[-1] + 1]), z0, z1)
     return layers, edges, y_range, x_range
+
+
+def _pick(volume, layers):
+    """As camadas escolhidas, sem copiar quando elas são seguidas."""
+    if layers[-1] - layers[0] + 1 == len(layers):
+        return volume[layers[0]:layers[-1] + 1]
+    return volume[layers]
 
 
 def _boundary(solid, axis):

@@ -2,6 +2,7 @@ import numpy as np
 import pyvista as pv
 import pytest
 
+import voxel_native
 from voxel_processing import build_voxel_surface, solid_fraction
 
 EDGES = np.array([0, 3, 4, 9])  # espessuras 3, 1 e 5
@@ -63,3 +64,84 @@ def test_limite_reduz_a_resolucao_sem_sortear():
 def test_nada_acima_do_threshold():
     volume = np.zeros((3, 4, 5), np.uint8)
     assert build_voxel_surface(volume, EDGES, full_box(volume), 128) is None
+
+
+def test_fracao_nao_depende_do_fator_z():
+    volume = random_volume()
+    exact = np.array([1.1, 0.1, 0.25])
+    expected = ((volume >= 128).sum(axis=(1, 2)) * exact).sum() / (exact.sum() * 72)
+    for factor in (0.01, 1, 50):
+        edges = np.concatenate([[0], np.cumsum(exact * factor)])
+        box = (0, edges[-1]), (0, 8), (0, 9)
+        assert solid_fraction(volume, edges, box, 128) == pytest.approx(expected)
+        mesh = mesh_of(build_voxel_surface(volume, edges, box, 128))
+        assert mesh.triangulate().volume / factor == pytest.approx(expected * exact.sum() * 72, rel=1e-4)
+
+
+def test_camada_de_espessura_zero_fica_fora():
+    volume = random_volume((4, 8, 9))
+    edges, without = [0, 3, 3, 4, 9], [0, 3, 4, 9]
+    points, quads, _ = build_voxel_surface(volume, edges, full_box(volume, edges), 128)
+    expected = build_voxel_surface(volume[[0, 2, 3]], without, full_box(volume, without), 128)
+    np.testing.assert_array_equal(points, expected[0])
+    assert solid_fraction(volume, edges, full_box(volume, edges), 128) == \
+        solid_fraction(volume[[0, 2, 3]], without, full_box(volume, without), 128)
+
+
+# A versão em C++ e a de reserva
+
+needs_native = pytest.mark.skipif(not voxel_native.supports(random_volume()), reason='sem a versão em C++')
+
+
+def sorted_faces(surface):
+    """Faces como conjunto de cantos em ordem de giro, começando pelo menor."""
+    faces = []
+    for quad in surface[0].reshape(-1, 4, 3).tolist():
+        first = quad.index(min(quad))
+        faces.append(quad[first:] + quad[:first])
+    return sorted(faces)
+
+
+CASES = [((3, 8, 9), ((0, 9), (0, 8), (0, 9)), 1), ((3, 31, 17), ((2, 6), (3, 30), (1, 17)), 1),
+         ((3, 31, 17), ((0.5, 8.5), (0, 31), (0, 17)), 4), ((3, 1, 1), ((0, 9), (0, 1), (0, 1)), 1)]
+
+
+@needs_native
+@pytest.mark.parametrize('shape, box, resolution', CASES)
+def test_cpp_da_a_mesma_malha_do_numpy(shape, box, resolution, monkeypatch):
+    volume = random_volume(shape)
+    threshold = int(volume.max()) if volume.size < 10 else 128
+    native = build_voxel_surface(volume, EDGES, box, threshold, resolution)
+    fraction = solid_fraction(volume, EDGES, box, threshold)
+    monkeypatch.setattr(voxel_native, 'supports', lambda volume: False)
+    reference = build_voxel_surface(volume, EDGES, box, threshold, resolution)
+    assert sorted_faces(native) == sorted_faces(reference)
+    assert fraction == solid_fraction(volume, EDGES, box, threshold)
+
+
+@needs_native
+@pytest.mark.parametrize('shape, box, resolution', CASES[:3])
+def test_unir_faces_mantem_a_superficie(shape, box, resolution):
+    # Manchas em vez de ruído, para haver o que unir
+    volume = np.repeat(np.repeat(random_volume(shape), 3, axis=1), 3, axis=2)[:, :shape[1], :shape[2]]
+    plain = build_voxel_surface(volume, EDGES, box, 128, resolution)
+    merged = build_voxel_surface(volume, EDGES, box, 128, resolution, merge=True)
+    assert len(merged[1]) < len(plain[1])
+    a, b = mesh_of(plain).triangulate(), mesh_of(merged).triangulate()
+    assert b.area == pytest.approx(a.area) and b.volume == pytest.approx(a.volume)
+    assert b.bounds == a.bounds
+
+    def side_areas(mesh):       # Área virada para cada um dos seis lados
+        mesh = mesh.compute_cell_sizes()
+        normals = np.rint(mesh.compute_normals(cell_normals=True, point_normals=False, split_vertices=False,
+                                               consistent_normals=False).cell_data['Normals'])
+        return [mesh.cell_data['Area'][(normals == side).all(axis=1)].sum()
+                for side in np.vstack([np.eye(3), -np.eye(3)])]
+    assert side_areas(b) == pytest.approx(side_areas(a))
+
+
+def test_sem_a_biblioteca_usa_o_numpy(monkeypatch, tmp_path):
+    monkeypatch.setattr(voxel_native, 'LIBRARY', tmp_path / 'nao_existe.dll')
+    monkeypatch.setattr(voxel_native, '_library', voxel_native._load())
+    volume = random_volume()
+    assert build_voxel_surface(volume, EDGES, full_box(volume), 128, merge=True) is not None
