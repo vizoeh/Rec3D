@@ -1,186 +1,127 @@
+import cv2
 import numpy as np
-from PIL import Image
-from pathlib import Path
 from scipy.interpolate import make_interp_spline
 
-def to_uint8(stack):
-    """
-    Converte o stack para 8 bits com uma única escala para todas as camadas.
+import photos
+from photos import to_uint8
 
-    Imagens de 10 a 16 bits são reduzidas pela menor profundidade de bits que
-    contém o maior valor do stack (câmeras de 12 bits salvam em arquivos de 16).
-    """
-    if stack.dtype == np.uint8:
-        return stack
-    if stack.dtype == bool:
-        return stack.astype(np.uint8) * 255
+MIN_ROWS, MAX_ROWS = 256, 1024      # Linhas das texturas laterais
 
-    peak = stack.max()
-    if np.issubdtype(stack.dtype, np.integer) and stack.min() >= 0:
-        bits = next(b for b in (8, 10, 12, 14, 16, 32, 64) if peak < 2 ** b)
-        return (stack >> (bits - 8)).astype(np.uint8)
 
-    # Ponto flutuante: usa a faixa de valores do próprio stack
-    low = stack.min()
-    return ((stack - low) * (255 / max(peak - low, 1e-12))).round().astype(np.uint8)
-
-# VERSÃO RESUMIDA
 class VolumeManager:
+    """
+    As fotos empilhadas e a posição de cada uma em Z.
+
+    As espessuras são guardadas em px do volume, sem arredondar: medidas, frações e malhas
+    usam o valor exato. Só o desenho das faces laterais é uma amostra, com número fixo de linhas.
+    """
     def __init__(self):
         self.volume = None
-        self.z_thicknesses = None
-
         self.dims = (0, 0, 0)
         self.is_grayscale = False
-        
-        self.z_thicknesses = None 
-        self.z_starts = None
-        self.z_cumulative = None 
-        self.total_z_height = 0
+        self.revision = 0                   # Muda a cada carga de fotos ou de espessuras
 
-        self.interpolation_mode = 'none'  # Modo padrão
+        self.z_thicknesses = np.zeros(0)    # Espessura de cada camada
+        self.z_starts = np.zeros(0)         # Onde cada camada começa
+        self.z_cumulative = np.zeros(0)     # Onde cada camada termina
+        self.total_z_height = 0.0
 
-    def load_stack(self, folder):
-        valid_exts = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
+        self.interpolation_mode = 'none'    # Modo padrão
 
+    @property
+    def z_edges(self):
+        """Fronteiras das camadas em px, começando em 0: uma a mais que o número de camadas."""
+        return np.concatenate([[0.0], self.z_cumulative])
 
-        path = Path(folder)
-        files = sorted([f for f in path.iterdir() if f.suffix.lower() in valid_exts])
-
-        if not files: return False
-
-        # Carrega tudo em uma linha usando list comprehension
-        temp_imgs = []
-        for f in files:
-            img = Image.open(f)
-            if img.mode == 'P': # Paleta: o pixel guarda um índice, não a cor
-                img = img.convert('RGB')
-            # transformamos em array imediatamente para não manter objeto PIL aberto
-            temp_imgs.append(np.array(img)) 
-            
-        # Empilha tudo num array NumPy 3D ou 4D
-        try:
-            self.volume = to_uint8(np.stack(temp_imgs))
-        except ValueError:
-            print("Erro: As imagens possuem tamanhos diferentes!")
+    def load_stack(self, folder, progress=None):
+        """
+        Lê as fotos da pasta. progress: função(feitas, total).
+        Retorna False, sem mudar o volume atual, se não há fotos ou os tamanhos são diferentes.
+        """
+        files = photos.list_photos(folder)
+        if not files:
             return False
-        
-        shape = self.volume.shape # (D, H, W, C)
 
-        if len(shape) == 3:
-            # (Depth, Height, Width) -> Grayscale
-            self.dims = shape
-            self.is_grayscale = True
-        elif len(shape) == 4:
-            # (Depth, Height, Width, Channels) -> RGB
-            self.dims = shape[:3] # Ignora o canal de cor na tupla de dimensões
-            self.is_grayscale = False
-        
-        self.z_thicknesses = np.ones(self.dims[0], dtype=int)
-        self.z_starts = np.arange(self.dims[0], dtype=int)
-        self.update_geometry()
-        
+        shape = photos.info(files[0])[0]
+        bits = photos.stack_bits(files)
+        color = [not photos.is_gray(f) for f in files]
+        if any(photos.info(f)[0][:2] != shape[:2] for f in files) or any(color) != all(color):
+            print("Erro: As imagens possuem tamanhos ou canais diferentes!")
+            return False
+
+        volume = np.empty((len(files), *shape), np.uint8)
+        # Fotos em ponto flutuante precisam de uma escala comum, então são convertidas juntas
+        floating = [] if photos.info(files[0])[1].kind != 'f' else np.stack([photos.read(f) for f in files])
+        if len(floating):
+            floating = to_uint8(floating)
+
+        def load(i):
+            image = floating[i] if len(floating) else to_uint8(photos.read(files[i]), bits)
+            if image.ndim == 3:
+                cv2.cvtColor(image, cv2.COLOR_BGR2RGB, dst=volume[i])
+            else:
+                volume[i] = image
+
+        photos.for_each(range(len(files)), load, progress)
+        self.volume = volume
+        self.dims = volume.shape[:3]
+        self.is_grayscale = volume.ndim == 3
+        self._set_thicknesses(np.ones(self.dims[0]))
         print(f"Volume carregado. Shape: {self.volume.shape}. Grayscale: {self.is_grayscale}")
         return True
-    
-    def update_geometry(self):
-        """Recalcula a altura física total e a régua de posições"""
-        self.total_z_height = np.sum(self.z_thicknesses)
-        
-        # Cria a 'régua' acumulada.
-        # Ex: [10, 20] -> [10, 30]. O pixel 15 cai no indice 1 (menor que 30, maior que 10)
+
+    def _set_thicknesses(self, thicknesses):
+        self.z_thicknesses = np.asarray(thicknesses, dtype=float)
         self.z_cumulative = np.cumsum(self.z_thicknesses)
+        self.z_starts = self.z_edges[:-1]
+        self.total_z_height = float(self.z_cumulative[-1])
+        self.revision += 1
 
     def set_layer_data(self, data):
-        if self.volume is None: 
+        """data: [(início, espessura), ...] em px. Camadas que faltarem ficam com 1 px."""
+        if self.volume is None:
             return
+        thicknesses = np.ones(self.dims[0])
+        given = [size for _, size in data[:self.dims[0]]]
+        thicknesses[:len(given)] = given
+        self._set_thicknesses(thicknesses)
 
-        d = self.dims[0]
-        count = min(len(data), d)
-        
-        # Extrai starts e sizes
-        new_starts = [int(item[0]) for item in data[:count]]
-        new_thicks = [int(item[1]) for item in data[:count]]
-        
-        # Completa se necessário
-        if count < d:
-            diff = d - count
-            last_end = new_starts[-1] + new_thicks[-1] if count > 0 else 0
-            for i in range(diff):
-                new_starts.append(last_end + i)
-                new_thicks.append(1)
-        
-        # Armazena AMBOS
-        self.z_starts = np.array(new_starts, dtype=int)
-        self.z_thicknesses = np.array(new_thicks, dtype=int)
-        
-        self.update_geometry()
+    def layer_index(self, z):
+        """Número da camada que ocupa a posição z, em px. Camadas de espessura 0 nunca são achadas."""
+        last = np.flatnonzero(self.z_thicknesses)[-1]
+        return np.minimum(np.searchsorted(self.z_cumulative, z, side='right'), last)
 
     def get_layer_at(self, z):
-        """Retorna a imagem da camada que ocupa o pixel z."""
-        idx = np.searchsorted(self.z_cumulative, z, side='right')
-        return self.volume[min(idx, self.dims[0] - 1)]
+        """Retorna a imagem da camada que ocupa a posição z, em px."""
+        return self.volume[self.layer_index(z)]
 
-    def get_slice_texture(self, axis, pct):
+    def sample_rows(self, z0, z1):
+        """Linhas para desenhar de z0 a z1: 4 na camada mais fina, dentro dos limites."""
+        thinnest = self.z_thicknesses[self.z_thicknesses > 0].min()
+        return int(np.clip(np.ceil(4 * (z1 - z0) / thinnest), MIN_ROWS, MAX_ROWS))
+
+    def get_side(self, axis, index, z0=0.0, z1=None, rows=None):
         """
-        Retorna fatia 2D do volume com interpolação opcional.
-        
+        Corte lateral do volume, de z0 a z1, com a interpolação escolhida.
+
         Args:
-            axis: 'x', 'y' ou 'z'
-            pct: Percentual da posição (0-100)
-        
-        Returns:
-            Array 2D (grayscale) ou 3D (RGB) da fatia
-        """
-        d, h, w = self.dims[:3]
-        
-        # ─────────────────────────────────────────────────────────────
-        # EIXO Z (Topo) - Sem interpolação necessária
-        # ─────────────────────────────────────────────────────────────
-        if axis == 'z':
-            target_pixel_z = int((pct/100) * self.total_z_height - 1)
-            idx = np.searchsorted(self.z_cumulative, target_pixel_z, side='right')
-            idx = min(idx, d-1)
-            return self.volume[idx, :, :]
-        
-        # ─────────────────────────────────────────────────────────────
-        # EIXOS LATERAIS (X ou Y) - Aplicar interpolação
-        # ─────────────────────────────────────────────────────────────
-        
-        # Extrai fatia lateral
-        if axis == 'x':
-            idx = int(pct/100 * (w-1))
-            if self.is_grayscale:
-                raw = self.volume[:, :, idx]
-            else:
-                raw = self.volume[:, :, idx, :]
-        else:  # axis == 'y'
-            idx = int(pct/100 * (h-1))
-            if self.is_grayscale:
-                raw = self.volume[:, idx, :]
-            else:
-                raw = self.volume[:, idx, :, :]
-        
-        # ─────────────────────────────────────────────────────────────
-        # Aplica interpolação baseada no modo selecionado
-        # ─────────────────────────────────────────────────────────────
-        
-        if self.interpolation_mode == 'none':
-            # Original: repete cada camada por sua espessura
-            return np.repeat(raw, self.z_thicknesses, axis=0)
-        
-        elif self.interpolation_mode == 'adaptive':
-            # Linear entre os centros das camadas, com as espessuras reais
-            return self._interpolate_adaptive(raw)
-        
-        elif self.interpolation_mode == 'cubic':
-            # Mais suave: interpolação cúbica
-            return self._interpolate_cubic(raw)
-        
-        else:
-            # Fallback para 'none' se modo inválido
-            return np.repeat(raw, self.z_thicknesses, axis=0)
+            axis: 'x' ou 'y'
+            index: coluna (x) ou linha (y) das fotos
+            rows: número de linhas do resultado; se omitido, sample_rows()
 
+        Returns:
+            Array (linhas, px) ou (linhas, px, canais). As linhas são igualmente
+            espaçadas, e cada uma mostra o valor no centro dela.
+        """
+        z1 = self.total_z_height if z1 is None else z1
+        rows = rows or self.sample_rows(z0, z1)
+        raw = self.volume[:, :, index] if axis == 'x' else self.volume[:, index]
+        z = z0 + (np.arange(rows) + 0.5) * (z1 - z0) / rows
+        if self.interpolation_mode == 'adaptive':
+            return self._interpolate_adaptive(raw, z)
+        if self.interpolation_mode == 'cubic':
+            return self._interpolate_cubic(raw, z)
+        return raw[self.layer_index(z)]
 
     # ─────────────────────────────────────────────────────────────────
     # MÉTODO AUXILIAR 1: Seletor de modo de interpolação
@@ -192,7 +133,7 @@ class VolumeManager:
         
         Args:
             mode (str): Modo de interpolação
-                - 'none': Sem interpolação (np.repeat)
+                - 'none': Sem interpolação (cada px mostra a sua camada)
                 - 'adaptive': Linear entre os centros das camadas - RECOMENDADO
                 - 'cubic': Spline cúbica - MAIS SUAVE
 
@@ -221,28 +162,25 @@ class VolumeManager:
     # MÉTODOS AUXILIARES 2: Interpolação em Z
     # ─────────────────────────────────────────────────────────────────
 
-    def _z_positions(self):
-        """Centros das camadas e dos pixels de saída, na mesma régua."""
-        centers = self.z_cumulative - self.z_thicknesses / 2.0
-        pixels = np.arange(self.total_z_height) + 0.5
-        return centers, pixels
+    def _centers(self, raw):
+        """Centros e fotos das camadas que têm espessura: dois centros não podem coincidir."""
+        real = self.z_thicknesses > 0
+        return (self.z_cumulative - self.z_thicknesses / 2)[real], raw[real]
 
-    def _interpolate_adaptive(self, raw):
+    def _interpolate_adaptive(self, raw, z):
         """
         Interpolação linear entre os centros das duas camadas vizinhas.
 
         Args:
             raw: fatia lateral (camadas, pixels) ou (camadas, pixels, canais)
-
-        Returns:
-            Array interpolado com altura = total_z_height
+            z: posição de cada linha do resultado
         """
+        centers, raw = self._centers(raw)
         if len(raw) == 1:
-            return np.repeat(raw, self.z_thicknesses, axis=0)
+            return np.repeat(raw, len(z), axis=0)
 
-        centers, pixels = self._z_positions()
-        before = np.clip(np.searchsorted(centers, pixels) - 1, 0, len(raw) - 2)
-        weight = (pixels - centers[before]) / (centers[before + 1] - centers[before])
+        before = np.clip(np.searchsorted(centers, z) - 1, 0, len(raw) - 2)
+        weight = (z - centers[before]) / (centers[before + 1] - centers[before])
         # Antes do primeiro centro e depois do último, mantém a camada da ponta
         weight = np.clip(weight, 0, 1).astype(np.float32)
         weight = weight.reshape(-1, *[1] * (raw.ndim - 1))
@@ -251,14 +189,14 @@ class VolumeManager:
         result = layers[before] * (1 - weight) + layers[before + 1] * weight
         return np.rint(result).astype(np.uint8)
 
-    def _interpolate_cubic(self, raw):
+    def _interpolate_cubic(self, raw, z):
         """
         Interpolação por spline cúbica: uma única spline para todos os pixels.
         Com menos de 4 camadas não há spline cúbica, então usa a linear.
         """
-        if len(raw) < 4:
-            return self._interpolate_adaptive(raw)
+        centers, layers = self._centers(raw)
+        if len(layers) < 4:
+            return self._interpolate_adaptive(raw, z)
 
-        centers, pixels = self._z_positions()
-        result = make_interp_spline(centers, raw.astype(float), k=3)(pixels)
+        result = make_interp_spline(centers, layers.astype(float), k=3)(z)
         return np.rint(np.clip(result, 0, 255)).astype(np.uint8)

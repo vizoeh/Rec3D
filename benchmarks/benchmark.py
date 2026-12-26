@@ -35,11 +35,26 @@ args = parser.parse_args()
 sys.path.insert(0, str(args.code.resolve()))
 
 import cv2
-from PyQt5.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication
 
 import image_processing as ip
 import main
 from depth_processing import calculate, load_csv_data
+
+try:
+    import alignment
+    import project
+except ImportError:  # Versões anteriores ao alinhamento
+    alignment = project = None
+try:
+    import photos
+except ImportError:  # Versões que gravavam antes de continuar
+    photos = None
+
+
+def flush():
+    if photos:
+        photos.flush()
 
 
 def measure(name, run, setup=lambda: None, repeat=args.repeticoes):
@@ -55,23 +70,54 @@ def measure(name, run, setup=lambda: None, repeat=args.repeticoes):
 
 def main_benchmark(work):
     files = sorted(f for f in args.stack.iterdir()
-                   if f.suffix.lower() in {'.png', '.jpg', '.jpeg', '.bmp', '.tif'})
+                   if f.suffix.lower() in {'.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff'})
     height, width = cv2.imread(str(files[0])).shape[:2]
     print(f'{len(files)} imagens de {width} x {height} px\n')
     print('| Operação | Mediana | Faixa |\n|---|---|---|')
 
     def fresh():
+        flush()
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir()
         for f in files:
             shutil.copy2(f, work / f.name)
 
-    measure('Equalização', lambda: ip.run_stack_equalization(work, work / files[0].name), fresh)
-    measure('Escala de cinza', lambda: ip.apply_grayscale(work), fresh)
-    measure('Inversão', lambda: ip.apply_inversion(work), fresh)
-    measure('Desfoque 3 px', lambda: ip.apply_blur(work, 3), fresh)
-    measure('Downsampling 50%', lambda: ip.apply_downsampling(work, 0.5), fresh)
-    measure('Recorte central', lambda: ip.apply_crop(work, width // 4, height // 4, width // 2, height // 2), fresh)
+    def opened():       # Como na janela: a lista de miniaturas já leu as fotos
+        fresh()
+        if photos:
+            photos.for_each(photos.list_photos(work), photos.read)
+
+    def four():
+        ip.apply_grayscale(work)
+        ip.apply_blur(work, 3)
+        ip.apply_inversion(work)
+        ip.apply_downsampling(work, 0.5)
+
+    def four_and_write():
+        four()
+        flush()
+
+    measure('Equalização', lambda: ip.run_stack_equalization(work, work / files[0].name), opened)
+    measure('Escala de cinza', lambda: ip.apply_grayscale(work), opened)
+    measure('Inversão', lambda: ip.apply_inversion(work), opened)
+    measure('Desfoque 3 px', lambda: ip.apply_blur(work, 3), opened)
+    measure('Downsampling 50%', lambda: ip.apply_downsampling(work, 0.5), opened)
+    measure('Recorte central', lambda: ip.apply_crop(work, width // 4, height // 4, width // 2, height // 2), opened)
+
+    measure('Quatro tratamentos seguidos', four, opened)
+    measure('Quatro tratamentos, até a última gravação', four_and_write, opened)
+
+    if alignment:
+        fresh()
+        measure('Calcular o alinhamento', lambda: alignment.compute_alignment(work))
+        result = alignment.compute_alignment(work)
+        crop = alignment.common_area(result)
+        measure('Gravar o alinhamento', lambda: alignment.apply_alignment(result, crop), fresh)
+        fresh()
+        backup, package = work.parent / 'backup', work.parent / 'teste.rec3d'
+        backup.mkdir(exist_ok=True)
+        measure('Salvar o projeto', lambda: project.save_project(package, {}, work, backup))
+        measure('Abrir o projeto (só as fotos)', lambda: project.load_project(package, work, backup))
 
     depths = load_csv_data(args.csv) if args.csv else {}
     values = [depths.get(f.name, i) for i, f in enumerate(files)]
@@ -87,7 +133,7 @@ def main_benchmark(work):
     fresh()
     widget.path = work
     widget.memory = calculate(values, 'centerAvg', args.fator)
-    measure('Carregar o stack', widget.reload_volume)
+    measure('Carregar o stack', widget.reload_volume, opened)
 
     position = [90]
 
@@ -108,12 +154,23 @@ def main_benchmark(work):
     with contextlib.redirect_stdout(io.StringIO()):
         widget.reload_volume()
     widget.voxel_threshold = 128
+    widget.visualization_mode = 'voxels'
+    builder = getattr(widget, 'voxel_builder', None)
+
+    def voxels():
+        widget.update_voxel_view()
+        if builder:
+            builder.wait(app.processEvents)
+
     for resolution in (1, 2):
         widget.voxel_resolution = resolution
         for limit in args.voxels:
             widget.voxel_limit = limit
-            measure(f'Voxels de {resolution} px, limite {limit:,}', widget.update_voxel_view,
+            measure(f'Voxels de {resolution} px, limite {limit:,}', voxels,
                     repeat=1 if args.code.resolve() != ROOT else args.repeticoes)
+            if builder:
+                measure('  prévia durante o arraste', widget.update_voxel_view)
+                builder.wait(app.processEvents)
             print(f'|   resultado | {widget.voxel_info_label.text()} | |')
 
 

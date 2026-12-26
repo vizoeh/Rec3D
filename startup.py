@@ -1,6 +1,8 @@
 from pathlib import Path
 import shutil, sys
 
+import workspace
+
 def clean_folder(folder):
     """ Remove todos os arquivos em uma pasta """
     for item in folder.iterdir():
@@ -14,7 +16,9 @@ def clean_folder(folder):
 
 def startup():
     ### Define o caminho base
-    base_path = Path.home() / "Documents" / "Rec3D"
+    base_path = workspace.base()
+    # Cada janela limpa só a própria pasta de trabalho
+    work_path = workspace.claim()
 
     # Caminho de origem (Onde o script/exe está)
     # Roda .py e o .exe
@@ -28,11 +32,12 @@ def startup():
     ### Estrutura de Diretórios
     folders = [
         base_path,                 # Raiz
-            base_path / "backup",
+            work_path / "backup",
             base_path / "example_stack",
-            base_path / "image_stack",
-            base_path / "temp",
-            base_path / "assets"
+            work_path / "image_stack",
+            work_path / "temp",
+            base_path / "assets",
+            work_path / "uncropped"     # Fotos inteiras, enquanto há um recorte
     ]
 
     ### Criação de diretórios em C:/user/Documents/Rec3D
@@ -49,7 +54,7 @@ def startup():
             print(f"Erro: {e}")
 
     ### Limpeza de diretórios
-    toClean = [folders[1],folders[3],folders[4]] # backup, image_stack, temp
+    toClean = [folders[1],folders[3],folders[4],folders[6]] # backup, image_stack, temp, uncropped
     for folder in toClean:
         clean_folder(folder)
     print('Pastas limpas.')

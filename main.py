@@ -1,1442 +1,175 @@
-from startup import startup
-from image_processing import run_stack_equalization, apply_downsampling, apply_blur, get_statistics, apply_grayscale, apply_inversion
-from depth_processing import load_csv_data, save_csv_data, calculate, generate_report
-from volume_processing import VolumeManager
-from voxel_processing import build_voxel_surface, solid_fraction
+import os
+os.environ['QT_API'] = 'pyside6'     # pyvistaqt e superqt usariam o PyQt5, se ele ainda estiver instalado
 
-import os, sys, shutil, ctypes
+import background
+import photos
+from startup import startup
+from volume_processing import VolumeManager
+from voxel_view import VoxelBuilder, VoxelRequest, build_mesh
+from project import save_project, load_project, ProjectError
+from dialogs import UNITS
+from histogram import Histogram, tone_histogram
+from i18n import tr
+from images_area import ImagesArea, number, significant
+from language_menu import LanguageButton, apply_language
+from layer_panel import LayerPanel, read_thumbnails
+from panel import NumberSpin, PanelMixin
+from scale import METERS, ScaleManager
+from export_dialog import ExportDialog
+from photo_view import CLICK_DISTANCE
+from pores_window import DEFAULTS, PoresWindow
+from start_page import StartPage, encode_thumbnail
+import i18n
+import preferences
+import theme
+import workspace
+from textured_face import TexturedFace
+
+import copy, sys, ctypes, json
 from contextlib import contextmanager
 from pathlib import Path
 
 import pyvista as pv
 import numpy as np
 
-from PyQt5.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QPushButton,
-                             QListWidget, QListWidgetItem, QFileDialog, QLabel, QFrame,
-                             QMainWindow, QStackedWidget, QAction, QToolBar, QApplication, 
-                             QSpinBox, QTextEdit, QDialog, QMessageBox, QSizePolicy, 
-                             QSizeGrip, QGraphicsScene, QGraphicsView, QGraphicsPixmapItem, 
-                             QGraphicsRectItem, QTableWidget, QHeaderView, QCheckBox,
-                             QTableWidgetItem, QRadioButton, QButtonGroup, QGroupBox, QComboBox,
-                             QDoubleSpinBox)
-from PyQt5.QtCore import pyqtSignal, QSize, Qt, QRectF, QPointF, QEvent
-from PyQt5.QtGui import QIcon, QPixmap, QMovie, QPen, QColor, QBrush, QPainter
+from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QFileDialog, QLabel, QFrame,
+                               QMainWindow, QStackedWidget, QApplication, QSpinBox, QMessageBox, QComboBox, QDoubleSpinBox, QScrollArea, QMenu, QToolButton,
+                               QButtonGroup, QGridLayout)
+from PySide6.QtCore import QEvent, QObject, Signal, QLocale, Qt, QTimer
+from PySide6.QtGui import QBrush, QColor, QIcon, QKeySequence
 from pyvistaqt import QtInteractor
 from superqt import QRangeSlider
-
-####### IMPORTAÇÃO E PROCEESSAMENTO DE IMAGENS #########
-
-class ImportWidget(QWidget):
-    folder_selected = pyqtSignal(str)
-
-    def __init__(self):
-        super().__init__()
-        
-        ### Caminho para cópia de arquvios (sandbox)
-        self.stack_dir = Path.home() / "Documents" / "Rec3D" / "image_stack"
-        self.backup_dir = Path.home() / "Documents" / "Rec3D" / "backup"
-        self.temp_dir = Path.home() / "Documents" / "Rec3D" / "temp"
-        self.selected_dir = None
-        
-        # Tela em esquerda e Direita
-        self.layout = QHBoxLayout(self)
-        self.setup_ui()
-
-        self.imageList.itemDoubleClicked.connect(self.open_viewer)
-
-    def setup_ui(self):
-        ######### Esquerda: Imagens e importação #########
-        left_layout = QVBoxLayout()
-        
-        # Galeria de imagens
-        self.imageList = QListWidget()
-        self.imageList.setViewMode(QListWidget.IconMode) # Modo Galeria
-        self.imageList.setIconSize(QSize(150, 150))      # Tamanho da miniatura
-        self.imageList.setResizeMode(QListWidget.Adjust) # Reorganiza ao redimensionar
-        self.imageList.setSpacing(17)                    # Espaço entre itens
-        left_layout.addWidget(self.imageList)
-
-        # Botão de carregar
-        self.loadButton = QPushButton("Selecionar Pasta com Stack de Imagens")
-        self.loadButton.setToolTip("Para o bom funcionamento do programa, as imagens devem ser nomeadas com o sufixo 00, 01, 02...")
-        self.loadButton.clicked.connect(self.select_folder)
-        self.loadButton.setMinimumHeight(50)
-        left_layout.addWidget(self.loadButton)
-
-        self.layout.addLayout(left_layout, stretch=3) # Ocupa 3 partes da tela
-
-        ######### Direita: Painel de Opções #########
-        self.options_panel = QFrame()
-        self.options_panel.setFrameShape(QFrame.StyledPanel)
-        self.options_layout = QVBoxLayout(self.options_panel)
-        
-        ### Recarregar e voltar
-
-        self.refresh_reload_layout = QHBoxLayout()
-
-        # Botão de recarregar imagens
-        self.refreshButton = (QPushButton('Recarregar imagens', clicked=self.refresh_display))
-        self.refresh_reload_layout.addWidget(self.refreshButton)
-
-        # Botão de Voltar
-        self.reloadButton = (QPushButton('Original'))
-        self.reloadButton.clicked.connect(lambda: self.upload_images(self.selected_dir))
-        self.reloadButton.setEnabled(False)
-        self.refresh_reload_layout.addWidget(self.reloadButton)
-
-        self.options_layout.addLayout(self.refresh_reload_layout)
-
-        ### Texto
-        self.infoBox = QTextEdit()
-        self.infoBox.setReadOnly(True)
-        self.infoBox.setMaximumHeight(200)
-        self.infoBox.setStyleSheet("background-color: #f0f0f0; border: 1px solid #ccc; font-size: 11px;")
-        self.infoBox.setHtml("<i>Nenhuma imagem carregada.</i>")
-        self.options_layout.addWidget(self.infoBox)
-
-         ### Título
-
-        self.options_layout.addWidget(QLabel("<b>Processamento de Imagem</b>"))
-
-        ### Botão de Equalização
-        self.equalization_layout = QVBoxLayout()
-        self.equalization_layout.addWidget(QLabel("Equalização:"))
-
-        self.equalizationButton = QPushButton("Selecione a referência")
-        self.equalizationButton.setEnabled(False)
-        self.equalizationButton.setToolTip("Equaliza os canais de cor das imagens importadas com base em uma imagem selecionada")
-        self.equalizationButton.clicked.connect(self.run_equalization) # Conecta o botão a função
-        self.equalization_layout.addWidget(self.equalizationButton)
-        self.options_layout.addLayout(self.equalization_layout)
-
-        ### Botão de escala de cinza
-        self.grayscaleLabel = QLabel("Escala de Cinza:")
-
-        self.grayscaleButton = QPushButton("Converter para Escala de Cinza")
-        self.grayscaleButton.setToolTip("Converte todas as imagens para escala de cinza (1 canal). Reduz o tamanho em memória por 3.")
-        self.grayscaleButton.clicked.connect(self.run_grayscale)
-        self.grayscaleButton.setEnabled(False)
-
-        self.options_layout.addWidget(self.grayscaleLabel)
-        self.options_layout.addWidget(self.grayscaleButton)
-
-        ### Botão de Inversão
-        self.invertLabel = QLabel("Inversão de Cores:")
-
-        self.invertButton = QPushButton("Inverter Cores")
-        self.invertButton.setToolTip("Inverte as cores das imagens (efeito negativo).")
-        self.invertButton.setEnabled(False)
-        self.invertButton.clicked.connect(self.run_invert)
-
-        self.options_layout.addWidget(self.invertLabel)
-        self.options_layout.addWidget(self.invertButton)
-
-        ### Botão de downsampling
-        self.downsample_layout = QVBoxLayout()
-        self.downsample_layout.addWidget(QLabel("Downsampling:"))
-
-        self.downsample_buttons_layout = QHBoxLayout()
-
-        self.downsample_50Button = QPushButton("50%")
-        self.downsample_50Button.setToolTip("Reduz as imagens para 50% do tamanho original")
-        self.downsample_50Button.setEnabled(False)
-
-        self.downsample_25Button = QPushButton("25%")
-        self.downsample_25Button.setToolTip("Reduz as imagens para 25% do tamanho original")
-        self.downsample_25Button.setEnabled(False)
-
-        self.restoreButton = QPushButton("Restaurar")
-        self.restoreButton.setToolTip("Restaura as imagens para o estado original antes do downsampling")
-        self.restoreButton.setEnabled(False) # Desativado por enquanto
-
-        self.downsample_buttons_layout.addWidget(self.downsample_50Button)
-        self.downsample_buttons_layout.addWidget(self.downsample_25Button)
-        self.downsample_buttons_layout.addWidget(self.restoreButton)
-        self.downsample_layout.addLayout(self.downsample_buttons_layout)
-        self.options_layout.addLayout(self.downsample_layout)
-
-        ### Blur Spinbox
-
-        self.blur_layout = QVBoxLayout()
-        self.blur_layout.addWidget(QLabel("Desfoque:"))
-
-        self.blur_layout_buttons_layout = QHBoxLayout()
-        self.blurSpinbox = QSpinBox()
-        self.blurSpinbox.setRange(3, 11)
-        self.blurSpinbox.setSingleStep(2) 
-        self.blurSpinbox.setValue(3)
-        self.blurSpinbox.setSuffix(" px")
-        self.blurSpinbox.setToolTip("Define o tamanho do kernel para o filtro utilizar. Útil para remover ruídos da imagem.")
-        self.blur_layout_buttons_layout.addWidget(self.blurSpinbox)
-
-        self.blurButton = QPushButton("Aplicar")
-        self.blurButton.clicked.connect(self.run_blur)
-        self.blurButton.setEnabled(False)
-        self.blur_layout_buttons_layout.addWidget(self.blurButton)
-
-        self.blur_layout.addLayout(self.blur_layout_buttons_layout)
-        self.options_layout.addLayout(self.blur_layout)
-
-        ###### GIF button
-        self.inspect_layout = QHBoxLayout()
-        self.gifButton = QPushButton("Gerar GIF Animado")
-        self.gifButton.setIcon(QIcon.fromTheme("image-x-generic"))
-        self.gifButton.setToolTip("Exporta as imagens como um GIF animado")
-        self.gifButton.setEnabled(False)
-        self.gifButton.clicked.connect(self.open_gif_dialog)
-        self.inspect_layout.addWidget(self.gifButton)
-      
-        self.btn_visual_crop = QPushButton(" Definir Recorte")
-        # Ícone de tesoura ou crop ajuda na UX
-        self.btn_visual_crop.setIcon(QIcon.fromTheme("transform-crop")) 
-        self.btn_visual_crop.setToolTip("Abre a primeira imagem para desenhar a área de corte.")
-        self.btn_visual_crop.clicked.connect(self.open_crop_dialog)
-        self.btn_visual_crop.setEnabled(False) # Começa travado
-        
-        self.inspect_layout.addWidget(self.btn_visual_crop)
-
-        self.options_layout.addLayout(self.inspect_layout)
-
-        # Conecta os botões às funções
-        self.imageList.itemSelectionChanged.connect(self.toggle_equalization_button) # Quando a seleçã da lista mudar, chame toggle_equalization_button
-        self.downsample_50Button.clicked.connect(lambda: self.downsample(0.5))
-        self.downsample_25Button.clicked.connect(lambda: self.downsample(0.25))
-        self.restoreButton.clicked.connect(self.restoreBackup)
- 
-        self.options_layout.addStretch() # Empurra tudo para cima
-
-        self.layout.addWidget(self.options_panel, stretch=1) # Ocupa 1 parte
-
-    def run_equalization(self):
-        selection = self.imageList.selectedItems()
-        if not selection: # Se não há nada selecionado, pare
-            return
-        else:
-            source = selection[0].toolTip() 
-            print(f"Equalizando com base em: {source}")
-            run_stack_equalization(self.stack_dir, source)
-            self.refresh_display()
-
-    def open_gif_dialog(self):
-        dialog = GifExportDialog(self.stack_dir, self.temp_dir, self)
-        dialog.exec_()
-
-    def open_crop_dialog(self):
-        """ Abre a primeira imagem do stack para definir o corte. """
-        # Pega o caminho da primeira imagem da lista
-        if self.imageList.count() == 0: return
-        first_image_path = self.imageList.item(0).toolTip()
-        
-        # Cria o dialog
-        self.crop_dialog = CropSelectionDialog(first_image_path, self)
-        
-        # CONEXÃO CRÍTICA: Conecta o sinal do dialog à nossa função de execução
-        # Quando o dialog emitir 'crop_confirmed', a função 'execute_crop_from_dialog' roda.
-        self.crop_dialog.crop_confirmed.connect(self.execute_crop_from_dialog)
-        
-        # Abre a janela em modo modal (trava o fundo)
-        self.crop_dialog.exec_()
-
-    def execute_crop_from_dialog(self, x, y, w, h):
-        """ Função chamada automaticamente (SLOT) quando o usuário confirma o corte visual. """
-        print(f"Recebido comando de corte: X={x}, Y={y}, W={w}, H={h}")
-        
-        # Feedback visual na janela principal
-        self.btn_visual_crop.setText("Processando Recorte...")
-        self.btn_visual_crop.setEnabled(False)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        # Força a interface a atualizar para mostrar o texto "Processando..." antes de travar
-        QApplication.processEvents() 
-
-        try:  
-            # 2. Executa o corte (usando a mesma função de antes)
-            from image_processing import apply_crop
-            count = apply_crop(self.stack_dir, x, y, w, h)
-            
-            # 3. Atualiza a tela
-            if count > 0:
-                QMessageBox.information(self, "Sucesso", f"Recorte aplicado em {count} imagens.")
-                self.refresh_display()
-            else:
-                QMessageBox.warning(self, "Atenção", "O recorte falhou ou estava fora dos limites da imagem.")
-
-        except Exception as e:
-            print(f"Erro crítico no recorte: {e}")
-            QMessageBox.critical(self, "Erro", f"Falha no processamento:\n{e}")
-            
-        finally:
-            # Restaura o botão
-            self.btn_visual_crop.setText(" Definir Recorte Visualmente...")
-            self.btn_visual_crop.setEnabled(True)
-            QApplication.restoreOverrideCursor()
-
-    def run_blur(self):
-        ksize = self.blurSpinbox.value()
-
-        # Visual
-        self.blurButton.setText("Aplicando...")
-        self.blurButton.setEnabled(False)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-
-        try:
-            apply_blur(self.stack_dir, ksize)
-            self.refresh_display()
-        except Exception as e:
-            print(f"Erro ao aplicar desfoque: {e}")
-        finally:
-            QApplication.restoreOverrideCursor()
-            self.blurButton.setText("Aplicar")
-            self.blurButton.setEnabled(True)
-
-    def open_viewer(self, item):
-        """ Abre a imagem clicada em tela cheia, com zoom e pan"""
-        image_path = item.toolTip()
-        if image_path:
-            viewer = ImageInspectionDialog(image_path, self)
-            viewer.exec_()
-
-    def toggle_equalization_button(self):
-        # Verifica se existe algum item selecionado na lista
-        if len(self.imageList.selectedItems()) > 0:
-            self.equalizationButton.setEnabled(True)  # Destrava
-            self.equalizationButton.setText("Aplicar")
-        else:
-            self.equalizationButton.setEnabled(False) # Trava de novo
-            self.equalizationButton.setText("Selecione a referência")
-
-    def select_folder(self):
-        folder = QFileDialog.getExistingDirectory(self, "Selecione a Pasta")
-        if folder: # String vazia (Cancelar) = False
-            self.selected_dir = folder
-            self.upload_images(folder)
-            self.folder_selected.emit(folder)
-
-    def upload_images(self, source_folder):
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            valid_images = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-            source_path = Path(source_folder)
-
-            ### Excluir arquivos de Rec3D/image_stack e .\backup
-            try:
-                if self.stack_dir.exists():
-                    for file in self.stack_dir.iterdir():
-                        if file.is_file():
-                            file.unlink()
-            except Exception as e:
-                print(f"Erro ao limpar pasta de stack: {e}")
-            
-            try:
-                if self.backup_dir.exists():
-                    for file in self.backup_dir.iterdir():
-                        if file.is_file():
-                            file.unlink()
-            except Exception as e:
-                print(f"Erro ao limpar pasta de backup: {e}")
-            
-            ### Copiar para Rec3D/image_stack
-            try:
-                # Ordenamos os arquvios para manter a sequência
-                files = sorted([f for f in source_path.iterdir() if f.is_file()])
-
-                for file in files:
-                    if file.suffix.lower() in valid_images:
-                        
-                        # Define o destino (Rec3D/image_stack)
-                        dest_file = self.stack_dir / file.name
-                        
-                        # Copia eles
-                        shutil.copy2(file, dest_file)
-                        
-                # Se quiser avisar o resto do programa que terminou:
-                # self.folder_selected.emit(str(self.stack_dir))
-
-            except Exception as e:
-                print(f"Erro ao processar imagens: {e}")
-
-            self.refresh_display()
-        finally:
-            QApplication.restoreOverrideCursor()
-
-    def refresh_display(self):     
-        self.imageList.clear() # Apaga os displays
-        valid_images = {".png", ".jpg", ".jpeg", ".bmp", ".tif"} 
-        try:
-            if not self.stack_dir.exists():
-                return
-            
-            files = sorted([f for f in self.stack_dir.iterdir() if f.is_file()])
-
-            for file in files:
-                if file.suffix.lower() in valid_images:
-                    item = QListWidgetItem(file.name)
-                    
-                    # QPixMap entende strings, não Paths
-                    pixmap = QPixmap(str(self.stack_dir / file.name)) 
-                    if not pixmap.isNull():
-                        pixmap = pixmap.scaled(150, 150, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                        
-                        item.setIcon(QIcon(pixmap))
-                        item.setToolTip(str(self.stack_dir / file.name)) # Tooltip mostra o caminho novo
-                        
-                        self.imageList.addItem(item)
-            
-            try:
-                if self.stack_dir.exists() and any(self.stack_dir.iterdir()):
-                    stats_html = get_statistics(self.stack_dir)
-                    self.infoBox.setHtml(stats_html)
-                else:
-                    self.infoBox.setHtml("<i>Nenhuma imagem carregada.</i>")
-            except Exception as e:
-                print(f"Erro ao obter estatísticas: {e}")
-                self.infoBox.setHtml("<i>Erro ao obter estatísticas das imagens.</i>")
-
-            has_images = self.imageList.count() > 0
-            self.downsample_50Button.setEnabled(has_images)
-            self.downsample_25Button.setEnabled(has_images)
-            self.reloadButton.setEnabled(has_images)
-            self.blurButton.setEnabled(has_images)
-            self.grayscaleButton.setEnabled(has_images)
-            self.gifButton.setEnabled(has_images)
-            self.btn_visual_crop.setEnabled(has_images)
-            self.invertButton.setEnabled(has_images)
-        except Exception as e:
-            print(f"Erro ao atualizar display: {e}")
-
-    def protect_backup(self):
-        """
-        Verifica se um backup já foi feito (imagens na pasta backup).
-        Se não, copia os arquivos de image_stack para backup.
-        """
-
-        if any(self.backup_dir.iterdir()):
-            # Já tem arquivos lá, não fazer nada
-            return # Sai da função
-
-        print('Criando backup de image_stack')
-        try:
-            for file in self.stack_dir.iterdir():
-                if file.is_file():
-                    shutil.copy2(file, self.backup_dir / file.name)
-            print("Backup concluído com sucesso!")
-            self.restoreButton.setEnabled(True) # Ativa o botão após o backup
-
-        except Exception as e:
-            print(f"Erro ao criar backup: {e}")
-
-    def run_invert(self):
-        self.invertButton.setText("Invertendo...")
-        self.invertButton.setEnabled(False)
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        
-        try:
-            # Processamento
-            count = apply_inversion(self.stack_dir)
-            
-            # 3. Atualiza tela
-            print(f"Inversão aplicada em {count} imagens.")
-            self.refresh_display()
-            
-        except Exception as e:
-            print(f"Erro na inversão: {e}")
-            QMessageBox.critical(self, "Erro", f"Falha ao inverter cores:\n{e}")
-            
-        finally:
-            self.invertButton.setText("Inverter Cores")
-            self.invertButton.setEnabled(True)
-            QApplication.restoreOverrideCursor()
-
-    def restoreBackup(self):
-        """
-        Restaura os arquivos de backup para image_stack.
-        Sobrescreve os arquivos existentes em image_stack.
-        """
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            try:
-                for file in self.backup_dir.iterdir():
-                    if file.is_file():
-                        shutil.copy2(file, self.stack_dir / file.name)
-                        file.unlink() # Remove o arquivo de backup após restaurar
-                print("Restauração concluída com sucesso!")
-                self.refresh_display()
-                self.restoreButton.setEnabled(False) # Desativa o botão após restaurar
-            except Exception as e:
-                print(f"Erro ao restaurar backup: {e}")
-        finally:
-            QApplication.restoreOverrideCursor()
-
-    def downsample(self, factor):
-        """
-        Faz backup de image_stack se necessário.
-        Aplica downsampling a todas as imagens na pasta image_stack.
-        Sobrescreve as imagens existentes.
-        """
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            self.protect_backup()
-            apply_downsampling(self.stack_dir, factor)
-            self.refresh_display()
-        finally:
-            QApplication.restoreOverrideCursor()
-
-    def run_grayscale(self):
-        """
-        Converte todas as imagens na pasta image_stack para escala de cinza.
-        Sobrescreve as imagens existentes.
-        """
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        self.grayscaleButton.setText("Convertendo...")
-        self.grayscaleButton.setEnabled(False)
-        try:
-            apply_grayscale(self.stack_dir)
-            self.refresh_display()
-        finally:
-            QApplication.restoreOverrideCursor()
-            self.grayscaleButton.setText("Converter para Escala de Cinza")
-            self.grayscaleButton.setEnabled(True)
-
-class GifExportDialog(QDialog):
-    def __init__(self, stack_dir, temp_dir, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Exportar GIF Animado")
-        self.resize(500, 600)
-        
-        self.stack_dir = stack_dir
-        self.temp_dir = temp_dir
-        self.preview_path = self.temp_dir / "preview.gif"
-        
-        # Layout Principal
-        layout = QVBoxLayout(self)
-        
-        # 1. Área de Visualização (Onde o GIF vai tocar)
-        self.lbl_preview = QLabel("Gerando Preview...")
-        self.lbl_preview.setAlignment(Qt.AlignCenter)
-        self.lbl_preview.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.lbl_preview.setStyleSheet("background-color: #222; color: white;")
-        layout.addWidget(self.lbl_preview)
-        
-        # 2. Controles
-        controls_layout = QHBoxLayout()
-        
-        controls_layout.addWidget(QLabel("Velocidade (FPS):"))
-        self.spin_fps = QSpinBox()
-        self.spin_fps.setRange(1, 60)
-        self.spin_fps.setValue(10) # Padrão 10 FPS
-        self.spin_fps.setSuffix(" fps")
-        self.spin_fps.valueChanged.connect(self.generate_preview) # Regenera se mudar velocidade
-        controls_layout.addWidget(self.spin_fps)
-        
-        controls_layout.addStretch()
-        
-        self.btn_save = QPushButton("Salvar GIF no Computador")
-        self.btn_save.clicked.connect(self.save_file)
-        self.btn_save.setStyleSheet("background-color: #4CAF50; color: white; font-weight: bold; padding: 10px;")
-        controls_layout.addWidget(self.btn_save)
-        
-        layout.addLayout(controls_layout)
-        
-        # Gera o primeiro preview ao abrir
-        self.generate_preview()
-
-    def generate_preview(self):
-        fps = self.spin_fps.value()
-        duration_ms = int(1000 / fps) # Converte FPS para milissegundos (ex: 10fps = 100ms)
-        
-        self.lbl_preview.setText("Gerando...")
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        
-        try:
-            from image_processing import generate_gif
-            success = generate_gif(self.stack_dir, self.preview_path, duration_ms)
-            
-            if success:
-                self.show_animation()
-            else:
-                self.lbl_preview.setText("Erro ao gerar GIF.")
-                
-        except Exception as e:
-            self.lbl_preview.setText(f"Erro: {e}")
-            print(e)
-            
-        QApplication.restoreOverrideCursor()
-
-    def show_animation(self):
-        # Usa QMovie para tocar o GIF na interface
-        self.movie = QMovie(str(self.preview_path))
-
-        self.movie.jumpToFrame(0) # Começa do primeiro frame
-        self.gif_original_size = self.movie.currentImage().size()
-
-        self.lbl_preview.setMovie(self.movie)
-        self.movie.start()
-
-    def save_file(self):
-        # Abre diálogo para salvar
-        options = QFileDialog.Options()
-        file_path, _ = QFileDialog.getSaveFileName(self, "Salvar GIF", "stack.gif", "GIF Files (*.gif)", options=options) # Retorna o file_path e o filtro selecionado
-        
-        if file_path:
-            try:
-                shutil.copy2(self.preview_path, file_path)
-
-                QMessageBox.information(self, "Sucesso", f"GIF salvo em:\n{file_path}")
-                self.accept() # Fecha a janela
-            except Exception as e:
-                print(f"Erro ao salvar: {e}")
-
-    def resizeEvent(self, event):
-        """Chamado automaticamente sempre que o diálogo é redimensionado."""
-        # Chama a implementação padrão primeiro
-        super().resizeEvent(event)
-        
-        # Verifica se temos o filme e se já capturamos o tamanho original
-        if hasattr(self, 'movie') and self.movie and hasattr(self, 'gif_original_size'):
-            
-            # 1. Qual o tamanho disponível no label agora?
-            available_size = self.lbl_preview.size()
-            
-            # 2. Calcula o novo tamanho mantendo a proporção.
-            # O método .scaled() do QSize faz a matemática difícil para nós.
-            # Qt.KeepAspectRatio é a chave aqui.
-            new_size = self.gif_original_size.scaled(available_size, Qt.KeepAspectRatio)
-            
-            # 3. Aplica o novo tamanho calculado ao filme
-            self.movie.setScaledSize(new_size)
-
-class ZoomGraphicsView(QGraphicsView):
-    def __init__(self, scene, parent=None):
-        super().__init__(scene, parent)
-        # Configurações padrão de UX
-        self.setDragMode(QGraphicsView.ScrollHandDrag)
-        self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
-        self.setResizeAnchor(QGraphicsView.AnchorUnderMouse)
-        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setFrameShape(QFrame.NoFrame)
-
-    def wheelEvent(self, event):
-        """
-        Sobrescreve o evento da roda do mouse.
-        """
-        # Zoom In/Out baseado na direção da roda
-        if event.angleDelta().y() > 0:
-            factor = 1.15
-        else:
-            factor = 1 / 1.15
-        
-        self.scale(factor, factor)
-
-        event.accept()
-
-class ImageInspectionDialog(QDialog):
-    def __init__(self, image_path, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle(f"Inspeção: {Path(image_path).name}")
-        self.resize(800, 600)
-        
-        layout = QVBoxLayout(self)
-        self.scene = QGraphicsScene()
-        pixmap = QPixmap(str(image_path))
-        self.scene.addItem(QGraphicsPixmapItem(pixmap))
-        
-        # Usa a sua classe ZoomGraphicsView que já está no código
-        self.view = ZoomGraphicsView(self.scene)
-        layout.addWidget(self.view)
-
-class CropSelectionDialog(QDialog):
-    """ Dialog para visualizar imagem e definir região de corte interativamente. """
-    # Sinal que envia as coordenadas (x, y, w, h) de volta para a janela principal
-    crop_confirmed = pyqtSignal(int, int, int, int)
-
-    def __init__(self, image_path, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle(f"Definir Recorte: {Path(image_path).name}")
-        self.resize(900, 700)
-        
-        # --- ESTADOS INTERNOS ---
-        self.start_point = None # Onde o clique começou
-        self.current_rect_item = None # O retângulo visual vermelho
-        self.is_drawing = False
-        
-        layout = QVBoxLayout(self)
-
-        # --- CENA E VIEW ---
-        self.scene = QGraphicsScene()
-        
-        # Carrega imagem
-        self.pixmap = QPixmap(str(image_path))
-        self.image_item = QGraphicsPixmapItem(self.pixmap)
-        self.scene.addItem(self.image_item)
-        # Define o tamanho da cena igual ao da imagem para facilitar coordenadas
-        self.scene.setSceneRect(QRectF(self.pixmap.rect())) 
-
-        # Configura a View
-        # Usamos QGraphicsView padrão, pois vamos controlar os eventos manualmente
-        self.view = ZoomGraphicsView(self.scene)
-        self.view.setRenderHint(QPainter.Antialiasing)
-
-        self.view.setDragMode(QGraphicsView.NoDrag) # Desativa o Pan padrão para podermos desenhar
-        self.view.setCursor(Qt.CrossCursor) # Cursor de mira para indicar modo de desenho
-        
-        # Instala o filtro de eventos para interceptar o mouse na view
-        self.view.viewport().installEventFilter(self)
-
-        layout.addWidget(self.view)
-        
-        # Barra inferior com instruções
-        info_layout = QHBoxLayout()
-        info_layout.addWidget(QLabel("<i>Instruções: Clique e arraste na imagem para desenhar a área de recorte.</i>"))
-        btn_cancel = QPushButton("Cancelar")
-        btn_cancel.clicked.connect(self.reject)
-        info_layout.addStretch()
-        info_layout.addWidget(btn_cancel)
-        layout.addLayout(info_layout)
-
-    def eventFilter(self, source, event):
-        """ Intercepta eventos do mouse na View para desenhar o retângulo. """
-        if source == self.view.viewport():
-            
-            # --- CORREÇÃO AQUI ---
-            # Não calculamos scene_pos aqui fora, pois eventos como 'Paint' não têm .pos()
-            
-            if event.type() == QEvent.MouseButtonPress and event.button() == Qt.LeftButton:
-                # Agora sabemos que é um clique, então é seguro pedir a posição
-                scene_pos = self.view.mapToScene(event.pos())
-                self.start_drawing(scene_pos)
-                return True # Consumimos o evento
-
-            elif event.type() == QEvent.MouseMove and self.is_drawing:
-                # Agora sabemos que é movimento do mouse
-                scene_pos = self.view.mapToScene(event.pos())
-                self.update_drawing(scene_pos)
-                return True
-
-            elif event.type() == QEvent.MouseButtonRelease and event.button() == Qt.LeftButton and self.is_drawing:
-                # Agora sabemos que soltou o botão
-                scene_pos = self.view.mapToScene(event.pos())
-                self.finish_drawing(scene_pos)
-                return True
-                
-        return super().eventFilter(source, event)
-
-    def start_drawing(self, scene_pos):
-        self.is_drawing = True
-        self.start_point = scene_pos
-        
-        # Remove retângulo anterior se existir
-        if self.current_rect_item:
-            self.scene.removeItem(self.current_rect_item)
-            self.current_rect_item = None
-
-        # Cria o novo retângulo visual (Vermelho, semi-transparente)
-        self.current_rect_item = QGraphicsRectItem()
-        pen = QPen(QColor(255, 0, 0), 2) # Borda vermelha grossa
-        brush = QBrush(QColor(255, 0, 0, 50)) # Preenchimento vermelho transparente
-        self.current_rect_item.setPen(pen)
-        self.current_rect_item.setBrush(brush)
-        # Define o retângulo inicial com tamanho 0
-        self.current_rect_item.setRect(QRectF(self.start_point, self.start_point))
-        self.scene.addItem(self.current_rect_item)
-
-    def update_drawing(self, scene_pos):
-        # Calcula o retângulo entre o ponto inicial e o atual
-        # .normalized() garante que funciona mesmo arrastando para trás/cima
-        rect = QRectF(self.start_point, scene_pos).normalized()
-        self.current_rect_item.setRect(rect)
-
-    def finish_drawing(self, scene_pos):
-        self.is_drawing = False
-        
-        # Obtém o retângulo final
-        final_rect = self.current_rect_item.rect().normalized()
-        
-        # Converte para inteiros (pixels)
-        x = int(final_rect.x())
-        y = int(final_rect.y())
-        w = int(final_rect.width())
-        h = int(final_rect.height())
-
-        # Validação mínima (evita cliques acidentais minúsculos)
-        if w < 5 or h < 5:
-            self.scene.removeItem(self.current_rect_item)
-            return
-
-        # Pergunta ao usuário se confirma
-        msg = f"Confirmar área de recorte?\nX={x}, Y={y}\nLargura={w}, Altura={h}"
-        resp = QMessageBox.question(self, "Confirmar Recorte", msg, QMessageBox.Yes | QMessageBox.No)
-
-        if resp == QMessageBox.Yes:
-            # Dispara o sinal com os números e fecha a janela
-            self.crop_confirmed.emit(x, y, w, h)
-            self.accept()
-        else:
-            # Se cancelar, só remove o retângulo visual e deixa tentar de novo
-            self.scene.removeItem(self.current_rect_item)
-
-####### PROFUNDIDADES E CONFIGURAÇÕES SIMILARES #######
-
-class DepthWidget(QWidget):
-
-    depth_data = pyqtSignal(list)
-
-    def __init__(self):
-        super().__init__()
-
-        self.stack_dir = Path.home() / "Documents" / "Rec3D" / "image_stack"
-        self.build_dir = Path.home() / "Documents" / "Rec3D" / "assets"
-        self.calculated_data = []
-
-        self.setup_ui()
-        self.update_diagram()
-        self.connect_change()
-
-    def setup_ui(self):
-        main_layout = QHBoxLayout(self)
-
-        ###### ESQUERDA: TABELA #######
-        table_layout = QVBoxLayout()
-
-        self.temp = QLabel("Tela de Profundidade- Em Construção")
-
-
-        ### Tabela
-        self.table = QTableWidget()
-        self.table.setColumnCount(5)
-        self.table.setHorizontalHeaderLabels(["Imagem", "Nome" ,"Valor", "Start (px)", "Size (px)"])
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.Stretch)
-        self.table.setColumnWidth(0,100)
-        self.table.verticalHeader().setDefaultSectionSize(100)
-        self.table.setIconSize(QSize(90, 90))
-
-        table_layout.addWidget(self.table)
-        ### Botão Importar/Exportar CSV
-        self.csvImpButton = QPushButton("Importar Valores (CSV)")
-        self.csvImpButton.clicked.connect(self.import_csv)
-        table_layout.addWidget(self.csvImpButton)
-
-        self.csvExpButton = QPushButton("Exportar Valores (CSV)")
-        self.csvExpButton.clicked.connect(self.export_csv)
-        table_layout.addWidget(self.csvExpButton)
-
-
-        main_layout.addLayout(table_layout, stretch=2)
-
-        ###### DIREITA: PAINEL DE OPÇÕES ######
-        control_panel = QFrame()
-        control_panel.setFrameShape(QFrame.StyledPanel)
-        control_layout = QVBoxLayout(control_panel)
-
-        control_layout.addWidget(QLabel("<b>Configurações de Profundidade</b>"))
-
-        # Espaçaento Uniforme
-
-        self.uniformGroup = QGroupBox('Modo Automático (uniforme):')
-        uniform_layout = QHBoxLayout()
-
-        self.uniformCheck = QCheckBox("Ativar modo Uniforme")
-        self.uniformCheck.setChecked(False)
-
-        self.uniformSpinbox = QSpinBox()
-        self.uniformSpinbox.setRange(1, 100)
-        self.uniformSpinbox.setValue(1)
-        self.uniformSpinbox.setSuffix(" px")
-        self.uniformSpinbox.setEnabled(False)
-        self.uniformCheck.toggled.connect(self.toggle_uniform)
-
-        uniform_layout.addWidget(self.uniformCheck)
-        uniform_layout.addWidget(self.uniformSpinbox)
-
-        # Calcular
-        self.calculateButton = QPushButton("Calcular")
-        self.calculateButton.clicked.connect(self.calculate_uniform)
-        uniform_layout.addWidget(self.calculateButton)
-
-        self.uniformGroup.setLayout(uniform_layout)
-        control_layout.addWidget(self.uniformGroup)
-
-        main_layout.addWidget(control_panel, stretch=2)
-
-        ####################### OPÇÕES NÃO UNIFORMES.
-
-        ### Direção
-
-        self.directionGroup = QGroupBox("Direção de Empilhamento")
-        dir_layout = QHBoxLayout()
-
-        self.groupDirButton = QButtonGroup(self)
-
-        self.incRadio = QRadioButton('Crescente (Z+)')
-        self.incRadio.setToolTip('Ex:0, 10, 20...')
-        self.incRadio.setChecked(True)
-
-        self.decRadio = QRadioButton("Decrescente (Z-)")
-        self.decRadio.setToolTip("Ex: 100, 90, 80...")
-
-        self.groupDirButton.addButton(self.incRadio)
-        self.groupDirButton.addButton(self.decRadio)
-
-        dir_layout.addWidget(self.incRadio)
-        dir_layout.addWidget(self.decRadio)
-
-        self.directionGroup.setLayout(dir_layout)
-        control_layout.addWidget(self.directionGroup)
-
-        ### Estratégia de Interpretação
-
-        self.strategyGroup = QGroupBox("Estratégia de Interpretação:")
-        strategy_layout = QVBoxLayout()
-        strategy_button_layout = QHBoxLayout()
-
-        self.combo_strategy = QComboBox()
-        # Adiciona item com Texto Visual e Dado Interno (UserRole)
-        self.combo_strategy.addItem("Até Seguinte", "troughNext")
-        self.combo_strategy.addItem("Média Central", "centerAvg")
-        self.combo_strategy.addItem("Até Anterior", "troughPrevious")
-        self.combo_strategy.setToolTip("Define como o valor da posição se relaciona com a fatia física.")
-        self.combo_strategy.currentIndexChanged.connect(self.update_diagram)
-        strategy_button_layout.addWidget(self.combo_strategy, stretch=3)
-
-        #Fac
-        self.facLabel = QLabel("Fator Z:")
-        self.facLabel.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        self.facLabel.setToolTip('Multiplicador para converter o valor do CSV em pixels.\nEx: Se CSV está em mm e 1mm = 10px, use 10.0')
-        self.facSpin = QDoubleSpinBox()
-        self.facSpin.setRange(0.01, 10000.0) # Permite de micro a macro
-        self.facSpin.setDecimals(2)            # Precisão de 4 casas
-        self.facSpin.setSingleStep(0.1)        # Passo da setinha
-        self.facSpin.setValue(1.0)             # Valor padrão
-        self.facSpin.setPrefix("x ")           # Sufixo visual
-
-        self.facSpin.valueChanged.connect(self.on_modification)
-        strategy_button_layout.addWidget(self.facLabel, stretch= 1) # Stretch menor
-        strategy_button_layout.addWidget(self.facSpin, stretch = 1)
-
-        strategy_layout.addLayout(strategy_button_layout)
-
-
-        # Diagrama
-        self.diagramLabel = QLabel()
-        self.diagramLabel.setAlignment(Qt.AlignCenter)
-        self.diagramLabel.setMinimumHeight(120)
-        #self.diagramLabel.setStyleSheet("border: 1px solid #ccc; background-color: white; border-radius: 4px;")
-        strategy_layout.addWidget(self.diagramLabel)
-
-        self.strategyGroup.setLayout(strategy_layout)
-        control_layout.addWidget(self.strategyGroup)
-
-        # Salvar para geração de imagens.
-
-        self.saveButton = QPushButton('Salvar')
-        self.saveButton.clicked.connect(self.save_depth)
-        control_layout.addWidget(self.saveButton)
-
-        self.infoBox = QTextEdit()
-        self.infoBox.setReadOnly(True)
-        self.infoBox.setMaximumHeight(200)
-        self.infoBox.setStyleSheet("background-color: #f0f0f0; border: 1px solid #ccc; font-size: 11px;")
-        self.infoBox.setHtml("<i>Salve as configurações antes.</i>")
-        control_layout.addWidget(self.infoBox)
-
-        control_layout.addStretch()
-
- # Empurra tudo para cima
-    def get_data(self):
-        """
-        Varre a table linha por linha, extraindo os dados.
-        Retorna duas listas:
-            - filenames: nomes dos arquivos (str)
-            - values: valores (float)
-        """
-
-        filenames = []
-        values = []
-
-        rows = self.table.rowCount()
-
-        if not rows: return []
-
-        for i in range(rows):
-            item_name = self.table.item(i, 1) # Nome
-            item_value = self.table.item(i, 2) # Valor
-
-            try:
-                val = float(item_value.text().replace(',','.'))
-            except ValueError:
-                val = 0.0
-        
-            filenames.append(item_name.text())
-            values.append(val)
-
-        return filenames, values
-
-    def table_feedback(self, data):
-        self.table.blockSignals(True)
-
-        for i, (start, thick) in enumerate(data):
-            if i < self.table.rowCount():
-                # Coluna 3: Onde começa
-                item_start = QTableWidgetItem(str(start))
-                item_start.setFlags(item_start.flags() ^ Qt.ItemIsEditable) # Read-only
-                item_start.setTextAlignment(Qt.AlignCenter)
-                self.table.setItem(i, 3, item_start)
-
-                # Coluna 4: Espessura
-                item_thick = QTableWidgetItem(str(thick))
-                item_thick.setFlags(item_thick.flags() ^ Qt.ItemIsEditable)
-                item_thick.setTextAlignment(Qt.AlignCenter)
-                
-                self.table.setItem(i, 4, item_thick)
-        
-        self.table.setHorizontalHeaderLabels(["Imagem", "Nome", "Valor", "Start (px)", "Size (px)"])
-        self.table.blockSignals(False)
-
-    def toggle_uniform(self, checked):
-        self.uniformSpinbox.setEnabled(checked)
-        self.table.setEnabled(not checked)
-
-        if checked:
-            self.incRadio.setChecked(True)
-            self.directionGroup.setEnabled(False)
-        else: self.directionGroup.setEnabled(True)
-
-    def calculate_uniform(self):
-        uniform = self.uniformCheck.isChecked()
-        step = self.uniformSpinbox.value()
-
-        if not self.stack_dir.exists(): return
-
-        valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-        files = sorted([f.name for f in self.stack_dir.iterdir() if f.suffix.lower() in valid_extensions])
-
-        if uniform:
-            for i in range(len(files)):
-                val = i * step
-                item = QTableWidgetItem(str(val))
-                item.setTextAlignment(Qt.AlignCenter)
-                self.table.setItem(i,2, item)
-        
-        self.on_modification()
-
-    def connect_change(self):
-        self.table.itemChanged.connect(self.on_modification)
-
-        self.groupDirButton.buttonClicked.connect(self.on_modification)
-        self.combo_strategy.currentIndexChanged.connect(self.on_modification)
-
-        #self.saveButton.setStyleSheet("background-color: #E74C3C; color: white; font-weight: bold;")
-
-    def on_modification(self):
-        self.saveButton.setEnabled(True)
-        self.saveButton.setText("Salvar *")
-
-    def save_depth(self):
-        try:
-            filenames, values = self.get_data()
-        except Exception as e:
-            print(f"ERRO EM get_data: {e}")
-            return
-        
-        if not values: return
-
-        direction = "inc" if self.incRadio.isChecked() else 'dec'
-        strategy = self.combo_strategy.currentData()
-
-        #Spinbox fator
-        try:
-            self.calculated_data = calculate(values, strategy, float(self.facSpin.value()))
-            self.table_feedback(self.calculated_data)
-            self.depth_data.emit(self.calculated_data)
-            print('Dados de camada salvos.')
-
-            ref_image = None
-            if self.stack_dir.exists():
-                valid_exts = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-                # Pega o primeiro arquivo válido encontrado
-                ref_image = next(
-                    (f for f in self.stack_dir.iterdir() if f.suffix.lower() in valid_exts), 
-                    None
-                )
-
-            report_html = generate_report(self.calculated_data, ref_image )
-            self.infoBox.setHtml(report_html)
-
-            self.saveButton.setText("Salvo")
-            self.saveButton.setEnabled(False)
-            self.on_modification()
-            #self.saveButton.setStyleSheet("background-color: #2ECC71; color: white; font-weight: bold;") # Verde
-        except Exception as e:
-            QMessageBox.critical(self, "Erro de Cálculo", f"Falha ao processar geometria:\n{e}")
-
-    def load_table(self):
-        """ 
-        Lê a pasta image_stack e atualiza a tabela.
-        Versão Debug: Imprime no console o que encontrou e força a cor do texto.
-        """
-        valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-        
-        if not self.stack_dir.exists(): 
-            print("AVISO: Pasta image_stack não existe.")
-            return
-
-        # 1. BACKUP: Salva valores digitados
-        saved_values = {}
-        rows = self.table.rowCount()
-        for i in range(rows):
-            item_name = self.table.item(i, 1)
-            item_val = self.table.item(i, 2)
-            if item_name and item_val:
-                saved_values[item_name.text()] = item_val.text()
-
-        # 2. LISTAGEM DO DISCO
-        try:
-            disk_files = sorted([f.name for f in self.stack_dir.iterdir() if f.suffix.lower() in valid_extensions])
-            print(f"Debug: Encontrados {len(disk_files)} arquivos na pasta.")
-        except Exception as e:
-            print(f"Erro ao listar arquivos: {e}")
-            return
-
-        # 3. CONFIGURA TABELA
-        self.table.blockSignals(True)
-        self.table.setRowCount(len(disk_files))
-
-        # 4. RECONSTRUÇÃO (Com proteção de cor e validação)
-        for i, filename in enumerate(disk_files):
-            fPath = str(self.stack_dir / filename)
-            
-            # --- COLUNA 0: IMAGEM ---
-            try:
-                pixmap = QPixmap(fPath)
-                if not pixmap.isNull():
-                    lbl_img = QLabel()
-                    scaled_pixmap = pixmap.scaled(90, 90, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                    lbl_img.setPixmap(scaled_pixmap)
-                    lbl_img.setAlignment(Qt.AlignCenter)
-                    lbl_img.setStyleSheet("background-color: transparent;")
-                    self.table.setCellWidget(i, 0, lbl_img)
-            except Exception as e:
-                print(f"Erro ao carregar imagem {filename}: {e}")
-
-            # --- COLUNA 1: NOME (Blindado) ---
-            item_name = QTableWidgetItem(str(filename))
-            
-            # Força a cor preta para garantir que não é texto branco em fundo branco
-            item_name.setForeground(QBrush(QColor("black"))) 
-            
-            # Define flags explicitamente (Ativado + Selecionável) em vez de XOR
-            item_name.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
-            item_name.setTextAlignment(Qt.AlignCenter)
-            
-            self.table.setItem(i, 1, item_name)
-            
-            # --- COLUNA 2: VALOR ---
-            val_to_restore = saved_values.get(filename, "0.0")
-            item_val = QTableWidgetItem(val_to_restore)
-            item_val.setTextAlignment(Qt.AlignCenter)
-            
-            # Força cor preta aqui também
-            item_val.setForeground(QBrush(QColor("black")))
-            
-            self.table.setItem(i, 2, item_val)
-
-        self.table.blockSignals(False)
-        self.saveButton.setEnabled(True)
-        self.saveButton.setText("Salvar")
-
-    def import_csv(self):
-        file_path, _ = QFileDialog.getOpenFileName(self, "Importar CSV", "", "CSV Files (*.csv);;All Files (*)")
-
-        if not file_path: return
-
-        if self.uniformCheck.isChecked():
-            self.uniformCheck.setChecked(False)
-
-        data_dict = load_csv_data(file_path)
-
-        if not data_dict:
-            QMessageBox.warning(self, "Aviso", "Não foi possível ler dados válidos deste CSV.")
-            return
-        
-        rows = self.table.rowCount()
-
-        for i in range(rows):
-            #
-            item_name =  self.table.item(i, 1)
-
-            if item_name:
-                fname = item_name.text()
-                if fname in data_dict:
-                    new_val = data_dict[fname]
-
-                    item_val = QTableWidgetItem(str(new_val))
-                    item_val.setTextAlignment(Qt.AlignCenter)
-
-                    self.table.setItem(i, 2, item_val)
-        
-        self.on_modification()
-
-    def export_csv(self):
-        file_path, _ = QFileDialog.getSaveFileName(self, "Exportar CSV", "depth_data.csv", "CSV Files (*.csv)")
-
-        if not file_path: return
-
-        filenames, values = self.get_data()
-
-        data_to_save = list(zip(filenames, values))
-
-        success = save_csv_data(file_path, data_to_save)
-
-        if success:
-            QMessageBox.information(self, "Sucesso", f"Arquivo salvo em:\n{file_path}")
-        else:
-            QMessageBox.critical(self, "Erro", "Falha ao gravar o arquivo. Verifique permissões.")
-
-    def update_diagram(self):
-        strategy = self.combo_strategy.currentData()
-
-        filename = f'strategy_{strategy}.png'
-        filepath = self.build_dir / filename
-
-        if filepath.exists():
-            pixmap = QPixmap(str(filepath))
-
-            if pixmap.width() > 280: pixmap = pixmap.scaledToWidth(280, Qt.SmoothTransformation)
-
-            self.diagramLabel.setPixmap(pixmap)
-            self.diagramLabel.setText("")
-        else:
-            self.diagramLabel.setText(f"Imagem não encontrada:\n{filename}")
-            self.diagramLabel.setStyleSheet("border: 2px dashed red; color: red;")
+from vtkmodules.vtkRenderingCore import vtkCellPicker
 
 ####### VOLUME. #######
 
-class ScaleManager:
-    """
-    Gerencia escalas independentes para X, Y, Z.
-    Usado para representação científica correta.
-    """
-    def __init__(self):
-        # Escalas em px/unidade (quantos pixels = 1 unidade real)
-        self.scale_x = 1.0  
-        self.scale_y = 1.0
-        self.scale_z = 1.0
-        
-        # Unidades
-        self.unit_x = "px"
-        self.unit_y = "px"
-        self.unit_z = "px"
-    
-    def set_scale(self, axis, pixels_per_unit, unit_name):
-        """
-        Define escala para um eixo.
-        
-        Args:
-            axis: 'x', 'y' ou 'z'
-            pixels_per_unit: Quantos pixels = 1 unidade (ex: 10px = 1mm)
-            unit_name: Nome da unidade ('mm', 'μm', 'cm', etc)
-        """
-        axis = axis.lower()
-        if axis == 'x':
-            self.scale_x = float(pixels_per_unit)
-            self.unit_x = unit_name
-        elif axis == 'y':
-            self.scale_y = float(pixels_per_unit)
-            self.unit_y = unit_name
-        elif axis == 'z':
-            self.scale_z = float(pixels_per_unit)
-            self.unit_z = unit_name
-    
-    def pixels_to_real(self, pixels, axis):
-        """Converte pixels em unidades reais (unidade/px)"""
-        axis = axis.lower()
-        if axis == 'x':
-            return pixels * self.scale_x
-        elif axis == 'y':
-            return pixels * self.scale_y
-        elif axis == 'z':
-            return pixels * self.scale_z
-        return pixels
-    
-    def get_scale_factors(self):
-        """
-        Retorna fatores de escala para aplicar no PyVista.
-        
-        Returns:
-            tuple: (scale_x, scale_y, scale_z) normalizados
-        """
-        # Normaliza pela menor escala
-        min_scale = min(self.scale_x, self.scale_y, self.scale_z)
-        
-        return (
-            self.scale_x / min_scale,
-            self.scale_y / min_scale,
-            self.scale_z / min_scale
-        )
-    
-    def format_distance(self, dist_x, dist_y, dist_z):
-        """
-        Formata distância 3D com unidades corretas.
-        
-        Args:
-            dist_x, dist_y, dist_z: Distâncias em pixels
-        
-        Returns:
-            dict com distâncias formatadas
-        """
-        real_x = self.pixels_to_real(dist_x, 'x')
-        real_y = self.pixels_to_real(dist_y, 'y')
-        real_z = self.pixels_to_real(dist_z, 'z')
-        
-        # Distância euclidiana só faz sentido se unidades forem iguais
-        if self.unit_x == self.unit_y == self.unit_z:
-            euclidean = np.sqrt(real_x**2 + real_y**2 + real_z**2)
-            euclidean_str = f"{euclidean:.3f} {self.unit_x}"
-        else:
-            euclidean_str = "N/A (unidades diferentes)"
-        
-        return {
-            'x': f"{real_x:.3f} {self.unit_x}",
-            'y': f"{real_y:.3f} {self.unit_y}",
-            'z': f"{real_z:.3f} {self.unit_z}",
-            'euclidean': euclidean_str
-        }
+SLIDER_STEPS = 1000     # Passos do corte em Z, e em X e Y até um volume ser aberto
 
-class MeasurementTool:
+def with_unit(value, unit):
+    return f"{significant(value)} {unit}".rstrip()
+
+
+class MeasurementTool(QObject):
     """
-    Permite medir distância entre dois pontos clicados no PyVista.
+    Mede a distância entre dois pontos clicados no volume, com o botão esquerdo ou o direito.
+    Arrastar continua girando e aproximando: só conta como clique o gesto que quase não se move.
+    Os pontos ficam em px internos do volume: mudar o exagero de Z redesenha a linha e mantém a medida.
     """
-    def __init__(self, plotter, scale_manager):
+    MARKS = ('measure_points', 'measure_line', 'measure_text')
+
+    def __init__(self, plotter, scale_manager, changed):
+        super().__init__(plotter)
         self.plotter = plotter
         self.scale_manager = scale_manager
+        self.changed = changed      # Chamada a cada clique
         self.points = []
-        self.line_actor = None
-        self.text_actor = None
-        self.sphere_actors = []
         self.measuring = False
-    
+        self.missed = False         # O último clique não pegou o volume
+        self._press = None          # Onde o botão foi apertado, em px de tela
+        plotter.installEventFilter(self)
+
     def start_measurement(self):
-        """Inicia modo de medição"""
-        self.points = []
+        self.clear_measurement()    # Também desliga uma medição que não terminou
         self.measuring = True
-        self.clear_measurement()
-        
-        self.plotter.enable_surface_point_picking(
-            callback=self.on_point_picked,
-            show_message=True,
-            color='red',
-            point_size=10
-        )
-        
-        print("Modo medição ativado. Clique 2 pontos no modelo.")
-    
+        self.plotter.setCursor(Qt.CrossCursor)
+
+    def eventFilter(self, _, event):
+        if self.measuring and event.type() in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease):
+            position = event.position()
+            if event.type() == QEvent.MouseButtonPress:
+                self._press = position if event.button() in (Qt.LeftButton, Qt.RightButton) else None
+            elif self._press is not None:
+                moved = (position - self._press).manhattanLength()
+                self._press = None
+                if moved < CLICK_DISTANCE:
+                    self.on_click(position)
+        return False    # O giro e o zoom do 3D também recebem o evento
+
+    def on_click(self, position):
+        """position: em px de tela, a partir do canto superior esquerdo da vista."""
+        width, height = self.plotter.render_window.GetSize()    # Maior que a do Qt com o zoom do Windows
+        picker = vtkCellPicker()
+        picker.Pick(position.x() * width / self.plotter.width(),
+                    height - 1 - position.y() * height / self.plotter.height(), 0, self.plotter.renderer)
+        self.missed = picker.GetActor() is None
+        if self.missed:
+            self.changed()
+        else:
+            self.on_point_picked(picker.GetPickPosition())
+
     def on_point_picked(self, point):
-        """Callback quando usuário clica um ponto"""
         if not self.measuring or len(self.points) >= 2:
             return
-        
-        self.points.append(point)
-        
-        # Adiciona esfera no ponto
-        sphere = pv.Sphere(radius=2.0, center=point)
-        actor = self.plotter.add_mesh(
-            sphere, 
-            color='red',
-            name=f'measure_point_{len(self.points)}'
-        )
-        self.sphere_actors.append(actor)
-        
-        print(f"Ponto {len(self.points)}: {point}")
-        
-        # Se temos 2 pontos, desenha linha e calcula distância
+        self.points.append(np.array(point, float) / (1, 1, self.scale_manager.z_factor()))
         if len(self.points) == 2:
-            self.finish_measurement()
-    
-    def finish_measurement(self):
-        """Finaliza medição e mostra resultado"""
-        p1, p2 = self.points
-        
-        # Cria linha
-        line = pv.Line(p1, p2)
-        self.line_actor = self.plotter.add_mesh(
-            line,
-            color='yellow',
-            line_width=3,
-            name='measure_line'
-        )
-        
-        # Calcula distâncias
-        dist_x = abs(p2[0] - p1[0])
-        dist_y = abs(p2[1] - p1[1])
-        dist_z = abs(p2[2] - p1[2])
-        
-        # Formata com unidades
-        result = self.scale_manager.format_distance(dist_x, dist_y, dist_z)
-        
-        # Cria texto no meio da linha
-        mid_point = [(p1[i] + p2[i])/2 for i in range(3)]
-        
-        text = (
-            f"ΔX: {result['x']}\n"
-            f"ΔY: {result['y']}\n"
-            f"ΔZ: {result['z']}\n"
-            f"Distância: {result['euclidean']}"
-        )
-        
-        # Adiciona label 3D
-        self.text_actor = self.plotter.add_point_labels(
-            [mid_point],
-            [text],
-            point_size=0,
-            font_size=12,
-            text_color='yellow',
-            name='measure_text'
-        )
-        
-        print("\n" + "="*50)
-        print("MEDIÇÃO COMPLETA")
-        print("="*50)
-        print(text)
-        print("="*50)
-        
-        self.measuring = False
-        self.plotter.disable_picking()
-    
-    def clear_measurement(self):
-        """Remove medição anterior"""
-        # Remove linha
-        if self.line_actor:
-            self.plotter.remove_actor(self.line_actor)
-            self.line_actor = None
-        
-        # Remove texto
-        if self.text_actor:
-            self.plotter.remove_actor(self.text_actor)
-            self.text_actor = None
-        
-        # Remove esferas
-        for actor in self.sphere_actors:
-            self.plotter.remove_actor(actor)
-        self.sphere_actors = []
-        
-        self.points = []
+            self.stop()
+        self.redraw()
+        self.plotter.render()
+        self.changed()
 
-class VolumeWidget(QWidget):
+    def stop(self):
+        self.measuring = self.missed = False
+        self._press = None
+        self.plotter.unsetCursor()
+
+    def result(self):
+        """O mesmo que ScaleManager.measure(), ou None se faltam pontos."""
+        if len(self.points) < 2:
+            return None
+        return self.scale_manager.measure(*np.abs(self.points[1] - self.points[0]))
+
+    def redraw(self):
+        """Refaz as marcas. Quem chama renderiza."""
+        for name in self.MARKS:
+            self.plotter.remove_actor(name, render=False)
+        if not self.points:
+            return
+        points = np.array(self.points) * (1, 1, self.scale_manager.z_factor())
+        style = {'color': theme.MARK, 'pickable': False, 'reset_camera': False, 'lighting': False,
+                 'render': False}
+        actors = [self.plotter.add_mesh(pv.PolyData(points), point_size=theme.px(12), render_points_as_spheres=True,
+                                        name='measure_points', **style)]
+        result = self.result()
+        if result:
+            actors.append(self.plotter.add_mesh(
+                pv.Line(*points), line_width=theme.px(3), name='measure_line', **style))
+            self.plotter.add_point_labels(
+                [points.mean(axis=0)], [with_unit(*(result['total'] or result['z']))],
+                point_size=0, font_size=theme.px(14), text_color=theme.MARK, shape_color=theme.MARK_OUTLINE,
+                shape_opacity=1, margin=theme.px(4), always_visible=True, pickable=False,
+                reset_camera=False, name='measure_text', render=False)
+        for actor in actors:    # Por cima de tudo: a reta passa por dentro do volume
+            actor.mapper.SetResolveCoincidentTopologyToPolygonOffset()
+            actor.mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0, -66000)
+            actor.mapper.SetRelativeCoincidentTopologyPointOffsetParameter(-66000)
+
+    def clear_measurement(self):
+        self.stop()
+        self.points = []
+        self.redraw()
+        self.plotter.render()
+
+class VolumeWidget(PanelMixin, QWidget):
+    scale_changed = Signal()
+    grayscale_requested = Signal()
+    pores_requested = Signal()
+
     def __init__(self):
         super().__init__()
 
-        self.path = Path.home() / 'Documents' / 'Rec3D' / 'image_stack'
+        self.path = workspace.root() / 'image_stack'
         self.memory = None
-        self.measurement_tool = None
+        self.scale_manager = ScaleManager()
+        self.auto_exaggeration = True   # O usuário ainda não escolheu um valor
+        self.drawn_z = None             # Quanto o desenho está esticado em Z
+        self.framed = False # A câmera já foi enquadrada no volume?
 
         # --- 1. Backend Validado ---
         self.manager = VolumeManager()
         
         # Dicionário para gerenciar os atores (telas 3D)
         self.actors = {} 
+        self.faces = {}         # Geometria e textura de cada face, reaproveitadas a cada desenho
         
         # Estado dos cortes (0 a 100%)
         self.cut_ranges = {
@@ -1455,281 +188,296 @@ class VolumeWidget(QWidget):
         
         # Cache de voxels
         self.voxel_actor = None
+        self.voxel_builder = VoxelBuilder(self)
+        self.voxel_builder.ready.connect(self._show_voxels)
         # =======================================================
 
         # --- 2. Interface Gráfica ---
         self.main_layout = QHBoxLayout(self)
+        self.main_layout.setContentsMargins(0, 0, 0, 0)
+        self.main_layout.setSpacing(0)
         
         # A. Visualizador 3D
         self.frame_3d = QFrame()
         self.layout_3d = QVBoxLayout(self.frame_3d)
+        self.layout_3d.setContentsMargins(0, 0, 0, 0)
         self.plotter = QtInteractor(self.frame_3d)
         self.layout_3d.addWidget(self.plotter.interactor)
         
-        # Configuração Visual
-        self.plotter.set_background("white")
-        self.plotter.show_axes()
+        self.measurement_tool = MeasurementTool(self.plotter, self.scale_manager, self.show_measurement)
         
-        # B. Painel Lateral
-        self.controls_panel = QFrame()
-        self.controls_panel.setFixedWidth(250)
-        self.controls_layout = QVBoxLayout(self.controls_panel)
+        # B. Painel lateral. Rola: sem isto, a janela não caberia em telas de 768 px de altura
+        self.controls_scroll = QScrollArea()
+        self.controls_scroll.setObjectName('panel')
+        self.controls_scroll.setWidgetResizable(True)
+        self.controls_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.controls_scroll.setFixedWidth(theme.px(312))
+        self.controls_scroll.setWidget(self._build_controls())
 
-        # --- NOVO BOTÃO DE ATUALIZAR ---
-        # Ele chama a função que relê a pasta image_stack
-        self.btn_reload = QPushButton("↻ Atualizar Visualização")
-        self.btn_reload.setToolTip("Recarrega as imagens da pasta caso tenham sido alteradas.")
-        self.btn_reload.clicked.connect(self.reload_volume)
-        self.controls_layout.addWidget(self.btn_reload)
-        self.controls_layout.addSpacing(15)
-        # -------------------------------
-        
-        # Sliders Duplos (SuperQt)
-        self.sliderGroup = QGroupBox('Cortes')
-        self.slider_layout = QVBoxLayout()
+        self.main_layout.addWidget(self.frame_3d, stretch=1)
+        self.main_layout.addWidget(self.controls_scroll)
+        self.toggle_voxel_mode()
+        self.show_measurement()
+        self.on_scale_changed()
+        self.update_theme()
 
-        self.create_slider("Corte X", 'x')
-        self.create_slider("Corte Y", 'y')
-        self.create_slider("Corte Z", 'z')
+    def _build_controls(self):
+        panel = QFrame()
+        panel.setObjectName('panelBody')
+        column = QVBoxLayout(panel)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        self._build_mode(column)
+        # Cada modo mostra só os seus controles
+        self.faces_box, self.voxel_box = QWidget(), QWidget()
+        for box, build in ((self.faces_box, self._build_faces), (self.voxel_box, self._build_voxels)):
+            layout = QVBoxLayout(box)
+            layout.setContentsMargins(0, 0, 0, 0)
+            build(layout)
+            column.addWidget(box)
+        self._build_exaggeration(column)
+        self._build_cuts(column)
+        self._build_measurement(column)
+        self._build_scale(column)
+        column.addStretch()
+        return panel
 
-        self.sliderGroup.setLayout(self.slider_layout)
-        self.controls_layout.addWidget(self.sliderGroup)
-
-        # Interpolação
-        self.interpolGroup = QGroupBox('Interpolação')
-        interpol_layout = QHBoxLayout()
-
-        self.interpolCheck = QCheckBox('OFF')
-        self.interpolCheck.setChecked(False)
-        interpol_layout.addWidget(self.interpolCheck)
-        self.interpolCheck.stateChanged.connect(self.sync_interpol)
-
-        self.interpolCombo = QComboBox()
-        self.interpolCombo.addItem("Linear (Recomendado)", "adaptive")
-        self.interpolCombo.addItem("Cúbico", "cubic")
-        self.interpolCombo.setEnabled(False)
-        self.interpolCombo.currentTextChanged.connect(self.sync_interpol)
-        interpol_layout.addWidget(self.interpolCombo)
-
-
-        self.interpolGroup.setLayout(interpol_layout)
-        self.controls_layout.addWidget(self.interpolGroup)
-
-
-        # ========================================================
-        # --- GRUPO VOXELIZADO ---
-        self.voxelGroup = QGroupBox('Modo Voxelizado')
-        voxel_layout = QVBoxLayout()
-
-        # Botão ativar/desativar
-        self.btn_voxel_mode = QPushButton("Ativar Modo Voxel")
-        self.btn_voxel_mode.setCheckable(True)
-        self.btn_voxel_mode.setToolTip("Apenas disponível para imagens em escala de cinza")
-        self.btn_voxel_mode.clicked.connect(self.toggle_voxel_mode)
+    def _build_mode(self, column):
+        section = self._section(column, tr("Mostrar"))
+        self.btn_planes_mode = self._button(
+            tr("Fotos"), self.toggle_voxel_mode, tr("As fotos nas seis faces do volume."))
+        self.btn_voxel_mode = self._button(
+            tr("Voxels"), self.toggle_voxel_mode, tr("Só o que tem tom igual ou acima do limiar, em blocos."))
+        group = QButtonGroup(self)
+        for button in (self.btn_planes_mode, self.btn_voxel_mode):
+            button.setCheckable(True)
+            group.addButton(button)
+        self.btn_planes_mode.setChecked(True)
         self.btn_voxel_mode.setEnabled(False)
-        voxel_layout.addWidget(self.btn_voxel_mode)
+        self._row(section, self.btn_planes_mode, self.btn_voxel_mode, stretch=True)
+        # O motivo de os voxels não estarem disponíveis fica à vista
+        self.color_note = self._note(section)
+        self.color_note.setText(tr("Os voxels precisam das fotos em escala de cinza."))
+        self.convertButton = self._button(
+            tr("Converter para escala de cinza"), self.grayscale_requested.emit,
+            tr("Converte todas as imagens. Só Voltar às originais traz as cores de volta."))
+        section.addWidget(self.convertButton)
+        self.color_note.hide()
+        self.convertButton.hide()
 
-        # Threshold
-        threshold_layout = QHBoxLayout()
-        threshold_layout.addWidget(QLabel("Threshold:"))
+    def _build_faces(self, column):
+        section = self._section(column, tr("Entre as camadas"))
+        self.interpolCombo = QComboBox()
+        for text, mode in ((tr("Sem interpolação"), 'none'), (tr("Linear (recomendada)"), 'adaptive'),
+                           (tr("Cúbica"), 'cubic')):
+            self.interpolCombo.addItem(text, mode)
+        self.interpolCombo.setToolTip(tr("Como preencher as laterais entre uma foto e a seguinte."))
+        self.interpolCombo.currentIndexChanged.connect(self.sync_interpol)
+        section.addWidget(self.interpolCombo)
+
+    def _build_voxels(self, column):
+        section = self._section(column, tr("Limiar"))
+        self.histogram = Histogram()
+        self.histogram.moved.connect(self.preview_threshold)
+        self.histogram.released.connect(self.on_voxel_param_changed)
+        section.addWidget(self.histogram)
+        self.histogram_timer = QTimer(self, interval=150, singleShot=True)
+        self.histogram_timer.timeout.connect(self.update_histogram)
+
         self.threshold_spin = QSpinBox()
         self.threshold_spin.setRange(0, 255)
-        self.threshold_spin.setValue(128)
+        self.threshold_spin.setValue(self.voxel_threshold)
+        self.threshold_spin.setKeyboardTracking(False)
         self.threshold_spin.valueChanged.connect(self.on_voxel_param_changed)
-        threshold_layout.addWidget(self.threshold_spin)
-        voxel_layout.addLayout(threshold_layout)
+        self._row(section, tr("Tom mínimo"), self.threshold_spin)
+        self.shareValue = self._value(section, tr("Acima do limiar"))
+        self.belowValue = self._value(section, tr("Abaixo (poros escuros)"))
+        section.addWidget(self._button(tr("Medir poros…"), self.pores_requested.emit,
+                                       tr("Volume, tamanho e forma de cada poro, e quanto confiar nos números.")))
 
-        # Resolução
-        resolution_layout = QHBoxLayout()
-        resolution_layout.addWidget(QLabel("Resolução:"))
         self.resolution_spin = QSpinBox()
         self.resolution_spin.setRange(1, 8)
-        self.resolution_spin.setValue(2)
-        self.resolution_spin.setSuffix("px")
-        self.resolution_spin.setToolTip("Tamanho do voxel (1=máxima, 4=baixa)")
+        self.resolution_spin.setValue(self.voxel_resolution)
+        self.resolution_spin.setSuffix(" px")
+        self.resolution_spin.setToolTip(tr("Lado de cada bloco. Não muda as porcentagens."))
+        self.resolution_spin.setKeyboardTracking(False)
         self.resolution_spin.valueChanged.connect(self.on_voxel_param_changed)
-        resolution_layout.addWidget(self.resolution_spin)
-        voxel_layout.addLayout(resolution_layout)
+        self._row(section, tr("Tamanho do voxel"), self.resolution_spin)
 
-        # Limite
-        limit_layout = QHBoxLayout()
-        limit_layout.addWidget(QLabel("Limite:"))
         self.limit_spin = QSpinBox()
         self.limit_spin.setRange(10000, 10000000)
         self.limit_spin.setSingleStep(100000)
-        self.limit_spin.setValue(2000000)
-        self.limit_spin.setSuffix(" faces")
-        self.limit_spin.setToolTip("Máximo de faces na malha. Acima disso, a resolução é reduzida automaticamente.")
+        self.limit_spin.setValue(self.voxel_limit)
+        self.limit_spin.setGroupSeparatorShown(True)
         self.limit_spin.setKeyboardTracking(False)
+        self.limit_spin.setToolTip(tr("Acima disso, o voxel aumenta sozinho para o desenho não travar."))
         self.limit_spin.valueChanged.connect(self.on_voxel_param_changed)
-        limit_layout.addWidget(self.limit_spin)
-        voxel_layout.addLayout(limit_layout)
+        self._row(section, tr("Limite de faces"), self.limit_spin)
+        self.voxel_info_label = self._note(section)
 
-        # Info label
-        self.voxel_info_label = QLabel("<i>Ative o modo para ver stats</i>")
-        self.voxel_info_label.setWordWrap(True)
-        self.voxel_info_label.setStyleSheet("font-size: 10px;")
-        voxel_layout.addWidget(self.voxel_info_label)
+    def _build_exaggeration(self, column):
+        section = self._section(column, tr("Exagero de Z"))
+        self.exaggerationSpin = NumberSpin()
+        self.exaggerationSpin.setRange(0.001, 1000000)
+        self.exaggerationSpin.setDecimals(3)
+        self.exaggerationSpin.setValue(1)
+        self.exaggerationSpin.setSuffix(" ×")
+        self.exaggerationSpin.setKeyboardTracking(False)
+        self.exaggerationSpin.setStepType(QDoubleSpinBox.AdaptiveDecimalStepType)
+        self.exaggerationSpin.setToolTip(tr("Quantas vezes desenhar a altura maior que a real."))
+        self.exaggerationSpin.valueChanged.connect(self.set_exaggeration)
+        self.realButton = self._button(tr("Real"), lambda: self.set_exaggeration(1), tr("Mesma proporção da amostra."))
+        self.autoButton = self._button(
+            tr("Automático"), lambda: self.set_exaggeration(None), tr("Escolhe um valor que deixa as camadas visíveis."))
+        self._row(section, self.exaggerationSpin, self.realButton, self.autoButton)
+        self.exaggerationNote = self._note(section)
 
-        self.voxelGroup.setLayout(voxel_layout)
-        self.controls_layout.addWidget(self.voxelGroup)
+    def _build_cuts(self, column):
+        section = self._section(column, tr("Cortes"))
+        self.sliders, self.cut_labels = {}, {}
+        for axis in 'xyz':
+            self.create_slider(section, axis)
+        self.wholeButton = self._button(tr("Mostrar inteiro"), self.reset_cuts)
+        self.wholeButton.setEnabled(False)
+        section.addWidget(self.wholeButton)
 
-        #########################################################
-        # --- CONTROLE DE ESCALA ---
-        self.scaleGroup = QGroupBox('Escala Científica')
-        scale_layout = QVBoxLayout()
-        
-        # X
-        x_layout = QHBoxLayout()
-        x_layout.addWidget(QLabel("X:"))
-        self.scale_x_spin = QDoubleSpinBox()
-        self.scale_x_spin.setRange(0.001, 10000.0)
-        self.scale_x_spin.setValue(1.0)
-        self.scale_x_spin.setDecimals(3)
-        self.scale_x_spin.setSuffix(" unit/px")
-        self.scale_x_spin.valueChanged.connect(self.on_scale_changed)
-        x_layout.addWidget(self.scale_x_spin)
-        
-        self.unit_x_combo = QComboBox()
-        self.unit_x_combo.addItems(["px", "mm", "μm", "cm", "nm"])
-        self.unit_x_combo.currentTextChanged.connect(self.on_scale_changed)
-        x_layout.addWidget(self.unit_x_combo)
-        scale_layout.addLayout(x_layout)
-        
-        # Y
-        y_layout = QHBoxLayout()
-        y_layout.addWidget(QLabel("Y:"))
-        self.scale_y_spin = QDoubleSpinBox()
-        self.scale_y_spin.setRange(0.001, 10000.0)
-        self.scale_y_spin.setValue(1.0)
-        self.scale_y_spin.setDecimals(3)
-        self.scale_y_spin.setSuffix(" unit/px")
-        self.scale_y_spin.valueChanged.connect(self.on_scale_changed)
-        y_layout.addWidget(self.scale_y_spin)
-        
-        self.unit_y_combo = QComboBox()
-        self.unit_y_combo.addItems(["px", "mm", "μm", "cm", "nm"])
-        self.unit_y_combo.currentTextChanged.connect(self.on_scale_changed)
-        y_layout.addWidget(self.unit_y_combo)
-        scale_layout.addLayout(y_layout)
-        
-        # Z
-        z_layout = QHBoxLayout()
-        z_layout.addWidget(QLabel("Z:"))
-        self.scale_z_spin = QDoubleSpinBox()
-        self.scale_z_spin.setRange(0.001, 10000.0)
-        self.scale_z_spin.setValue(1.0)
-        self.scale_z_spin.setDecimals(3)
-        self.scale_z_spin.setSuffix(" unit/px")
-        self.scale_z_spin.valueChanged.connect(self.on_scale_changed)
-        z_layout.addWidget(self.scale_z_spin)
-        
-        self.unit_z_combo = QComboBox()
-        self.unit_z_combo.addItems(["px", "mm", "μm", "cm", "nm"])
-        self.unit_z_combo.currentTextChanged.connect(self.on_scale_changed)
-        z_layout.addWidget(self.unit_z_combo)
-        scale_layout.addLayout(z_layout)
-        
-        # Botão aplicar
-        #self.apply_scale_btn = QPushButton("Aplicar Escala ao Modelo")
-        #self.apply_scale_btn.clicked.connect(self.apply_scale_to_model)
-        #scale_layout.addWidget(self.apply_scale_btn)
-        
-        self.scaleGroup.setLayout(scale_layout)
-        self.controls_layout.addWidget(self.scaleGroup)
+    def _build_measurement(self, column):
+        section = self._section(column, tr("Medir no volume"))
+        self.btn_measure = self._button(tr("Medir"), self.start_measurement, tr("Clique em dois pontos do volume."))
+        self.btn_measure.setCheckable(True)     # Fica marcado enquanto espera os cliques
+        self.btn_clear_measure = self._button(tr("Limpar"), self.clear_measurement)
+        self._row(section, self.btn_measure, self.btn_clear_measure, stretch=True)
+        self.measureValues = QWidget()
+        rows = QVBoxLayout(self.measureValues)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(theme.px(7))
+        self.measureFields = {key: self._value(rows, text) for key, text in (
+            ('total', tr("Distância")), ('x', tr("Em X")), ('y', tr("Em Y")), ('z', tr("Em Z")))}
+        section.addWidget(self.measureValues)
+        self.measure_result = self._note(section)
 
-        #######################################################################
+    def _build_scale(self, column):
+        section = self._section(column, tr("Escala"))
+        self.pixelValue = self._value(section, tr("Tamanho do pixel"))
+        self.heightUnitValue = self._value(section, tr("Unidade das alturas"))
+        self.typeScaleButton = self._button(
+            tr("Digitar o tamanho do pixel"), lambda: self.scale_box.setVisible(self.typeScaleButton.isChecked()),
+            tr("A área Imagens também lê o valor da barra gravada na foto."))
+        self.typeScaleButton.setCheckable(True)
+        section.addWidget(self.typeScaleButton)
+        self.scale_box = QWidget()
+        rows = QVBoxLayout(self.scale_box)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(theme.px(7))
+        fields = []
+        for axis in 'XY':
+            spin, combo = NumberSpin(), QComboBox()
+            spin.setDecimals(5)
+            spin.setRange(0.00001, 10000.0)
+            spin.setValue(1.0)
+            spin.valueChanged.connect(self.on_scale_changed)
+            combo.addItems(UNITS)
+            combo.currentTextChanged.connect(self.on_scale_changed)
+            self._row(rows, axis, spin, combo)
+            fields += [spin, combo]
+        self.scale_x_spin, self.unit_x_combo, self.scale_y_spin, self.unit_y_combo = fields
+        section.addWidget(self.scale_box)
+        self.scale_box.hide()
 
-        self.measureGroup = QGroupBox('Medição de Distância')
-        measure_layout = QVBoxLayout()
-        
-        self.btn_measure = QPushButton("📏 Medir Distância (2 cliques)")
-        self.btn_measure.clicked.connect(self.start_measurement)
-        measure_layout.addWidget(self.btn_measure)
-        
-        self.btn_clear_measure = QPushButton("Limpar Medição")
-        self.btn_clear_measure.clicked.connect(self.clear_measurement)
-        measure_layout.addWidget(self.btn_clear_measure)
-        
-        self.measure_result = QLabel("<i>Clique no botão acima para iniciar</i>")
-        self.measure_result.setWordWrap(True)
-        self.measure_result.setStyleSheet("font-size: 10px; padding: 5px;")
-        measure_layout.addWidget(self.measure_result)
-        
-        self.measureGroup.setLayout(measure_layout)
-        self.controls_layout.addWidget(self.measureGroup)
-
-        ########################################################################
-        # Desabilita controles inicialmente
-        self.threshold_spin.setEnabled(False)
-        self.resolution_spin.setEnabled(False)
-        self.limit_spin.setEnabled(False)
-        # =====================================
-        
-        self.controls_layout.addStretch()
-
-        self.main_layout.addWidget(self.frame_3d, stretch=4)
-        self.main_layout.addWidget(self.controls_panel, stretch=1)
-
-        self.scale_manager = ScaleManager()
+    def update_theme(self):
+        """ Fundo, eixos e aviso do 3D. As fotos e os voxels não mudam. """
+        self.plotter.set_background(theme.current.viewer)
+        self.plotter.add_axes(color=theme.current.text)
+        self.show_exaggeration()
+        self.histogram.update()
+        for slider in self.sliders.values():
+            # barColor só vale com a janela em foco; sem foco, o superqt volta ao azul dele
+            slider.setProperty('barColor', QBrush(QColor(theme.current.accent_text)))
+            slider._style.brush_inactive = theme.current.accent_text
 
     def sync_interpol(self):
-        is_active = self.interpolCheck.isChecked()
-        self.interpolCombo.setEnabled(is_active)
-
-        if not is_active:
-            self.manager.set_interpolation('none')
-            self.interpolCheck.setText('OFF')
-        else:
-            selected_mode = self.interpolCombo.currentData()
-            self.manager.set_interpolation(selected_mode)
-            self.interpolCheck.setText('ON')
-
+        self.manager.set_interpolation(self.interpolCombo.currentData())
         self.refresh_view()
 
-    def create_slider(self, label_text, axis_key):
-        lbl = QLabel(f"<b>{label_text}</b>")
-        self.slider_layout.addWidget(lbl)
-        
+    def create_slider(self, section, axis):
+        label = self._value(section, tr("Corte {axis}", axis=axis.upper()))
         slider = QRangeSlider(Qt.Horizontal)
-        slider.setRange(0, 100)
-        slider.setValue((0, 100))
-        
-        # Lambda para identificar qual eixo mudou
-        slider.valueChanged.connect(lambda val: self.update_range(val, axis_key))
-        
-        self.slider_layout.addWidget(slider)
-        self.slider_layout.addSpacing(15)
+        slider.setRange(0, SLIDER_STEPS)
+        slider.setValue((0, SLIDER_STEPS))
+        slider.valueChanged.connect(
+            lambda value: self.update_range(tuple(100 * v / slider.maximum() for v in value), axis))
+        section.addWidget(slider)
+        self.sliders[axis], self.cut_labels[axis] = slider, label
+        self.show_cut(axis)
+
+    def show_cut(self, axis):
+        low, high = self.cut_ranges[axis]
+        self.cut_labels[axis].setText(tr("{low} a {high}%", low=round(low), high=round(high)))
+
+    def reset_cuts(self):
+        for slider in self.sliders.values():
+            slider.blockSignals(True)
+            slider.setValue((slider.minimum(), slider.maximum()))
+            slider.blockSignals(False)
+        for axis in self.sliders:
+            self.cut_ranges[axis] = (0, 100)
+            self.show_cut(axis)
+        self.wholeButton.setEnabled(False)
+        self.refresh_view()
+
+    def fit_sliders(self):
+        """Cada passo do corte vale 1 px em X e Y. Em Z, onde as camadas não têm px, 0,1% da altura."""
+        _, height, width = self.manager.dims
+        for axis, steps in (('x', width), ('y', height), ('z', SLIDER_STEPS)):
+            slider = self.sliders[axis]
+            slider.blockSignals(True)
+            slider.setRange(0, steps)
+            slider.setValue(tuple(round(v / 100 * steps) for v in self.cut_ranges[axis]))
+            slider.blockSignals(False)
 
     def reload_volume(self):
-        """Lê o disco novamente e atualiza a textura sem mexer na câmera"""
+        """Lê o disco novamente e atualiza a textura. A câmera só muda se as fotos mudaram de tamanho."""
         if not self.path:
             print("Nenhuma pasta definida para atualizar.")
             return
 
         print(f"Recarregando imagens de: {self.path}")
         
+        size = self.manager.dims[1:3]
         # Força o Backend a reler os arquivos do disco
-        success = self.manager.load_stack(self.path)
+        success = background.run(lambda progress: self.manager.load_stack(self.path, progress),
+                                 self.window(), tr("Montando o volume…"))
         
+        if success and self.manager.dims[1:3] != size:
+            # Recorte ou redução: a câmera e os pontos da medida valiam para o tamanho anterior
+            self.framed = False
+            self.measurement_tool.clear_measurement()
+            self.show_measurement()
         if success:
             # Atualiza a geometria (caso o número de imagens tenha mudado) e as texturas
             if self.memory is not None:
                 self.manager.set_layer_data(self.memory)
-                        # Verifica grayscale e habilita botão voxel
-        if self.manager.is_grayscale:
-            self.btn_voxel_mode.setEnabled(True)
-        else:
-            self.btn_voxel_mode.setEnabled(False)
-            if self.btn_voxel_mode.isChecked():
-                self.btn_voxel_mode.setChecked(False)
-                self.toggle_voxel_mode()
-        
+            self.fit_sliders()
+        # Verifica grayscale e habilita botão voxel
+        gray = self.manager.is_grayscale
+        self.btn_voxel_mode.setEnabled(gray)
+        self.color_note.setVisible(success and not gray)
+        self.convertButton.setVisible(success and not gray)
+        if not gray and self.btn_voxel_mode.isChecked():
+            self.set_voxel_mode(False)
+
+        self.update_exaggeration()
         self.refresh_view()
+        if success and not self.framed:
+            # Sem isto, a câmera começa dentro do volume e a tela parece vazia
+            self.plotter.reset_camera()
+            self.framed = True
 
     def update_range(self, value, axis):
         """Atualiza estado interno e redesenha"""
-        self.cut_ranges[axis] = value 
+        self.cut_ranges[axis] = value
+        self.show_cut(axis)
+        self.wholeButton.setEnabled(any(tuple(cut) != (0, 100) for cut in self.cut_ranges.values()))
         self.refresh_view()
 
     def refresh_view(self):
@@ -1751,24 +499,31 @@ class VolumeWidget(QWidget):
 
     def get_cut_box(self):
         """
-        Converte os sliders (0 a 100%) para pixels do volume.
+        Converte os sliders (0 a 100%) para pixels do volume; Z pode ser fracionário.
         Retorna ((iz_min, iz_max), (iy_min, iy_max), (ix_min, ix_max)).
         """
         d, h, w = self.manager.dims[:3]
         box = []
-        for axis, size in (('z', int(self.manager.total_z_height)), ('y', h), ('x', w)):
+        # Z não é arredondado: as camadas têm espessura exata
+        total = self.manager.total_z_height
+        low, high = (value / 100 * total for value in self.cut_ranges['z'])
+        thinnest = total / 1000
+        low = min(low, total - thinnest)
+        box.append((low, max(high, low + thinnest)))
+        for axis, size in (('y', h), ('x', w)):
             low, high = self.cut_ranges[axis]
             # Garante pelo menos 1 pixel, sem sair do volume
-            start = min(int(low/100 * size), size - 1)
-            end = max(int(high/100 * size), start + 1)
+            start = min(round(low/100 * size), size - 1)
+            end = max(round(high/100 * size), start + 1)
             box.append((start, end))
         return tuple(box)
 
     def receive_geometry_data(self, data):
-        """Slot: Recebe dados da Aba 2"""
+        """Recebe [(início, espessura), ...] calculados na área Imagens"""
         print("VolumeWidget: Recebendo geometria...")
         self.memory = data
         self.manager.set_layer_data(data)
+        self.update_exaggeration()
         self.refresh_view()
 
     def update_volume_view(self):
@@ -1783,225 +538,131 @@ class VolumeWidget(QWidget):
 
         with self.single_render():
             self._draw_planes()
+            self.apply_z_scale()
 
     def _draw_planes(self):
-        # 1. Limpeza
-        for actor in self.actors.values():
-            self.plotter.remove_actor(actor)
-        self.actors.clear()
+        manager, box = self.manager, self.get_cut_box()
+        for name, axis, index, corners, crop in self._faces(box):
+            if axis == 'z':     # Foto inteira: o recorte só muda o trecho mostrado
+                key = (manager.revision, axis, index)
+                read = lambda index=index: manager.volume[index]
+            else:
+                key = (manager.revision, axis, index, box[0], manager.interpolation_mode)
+                read = lambda axis=axis, index=index: manager.get_side(axis, index, *box[0])
+            face = self.faces.setdefault(name, TexturedFace())
+            face.update(corners, crop, key, read)
+            if name not in self.actors:
+                self.actors[name] = self.plotter.add_actor(face.actor, name=name, reset_camera=False)[0]
 
-        # 2. Recorte em pixels do volume
-        (iz_min, iz_max), (iy_min, iy_max), (ix_min, ix_max) = self.get_cut_box()
-        xm, xM = self.cut_ranges['x']
-        ym, yM = self.cut_ranges['y']
+    def _faces(self, box):
+        """
+        As 6 faces do recorte: (nome, eixo, índice no eixo, cantos no espaço 3D, trecho da textura).
 
-        # 3. Dimensões da caixa recortada
-        box_w = ix_max - ix_min
-        box_h = iy_max - iy_min
-        box_d = iz_max - iz_min
+        A textura tem as linhas da foto (ou Z, nas laterais) na vertical e as colunas na
+        horizontal. Os cantos e o trecho seguem a mesma ordem.
+        """
+        (z0, z1), (y0, y1), (x0, x1) = box
+        height, width = self.manager.dims[1:3]
+        total = self.manager.total_z_height
 
-        # 4. Centro da caixa no espaço 3D (X e Z invertidos)
-        d, h, w = self.manager.dims[:3]
-        cx = w - (ix_min + ix_max) / 2
-        cy = (iy_min + iy_max) / 2
-        cz = self.manager.total_z_height - (iz_min + iz_max) / 2
+        def corners(points):    # X e Z invertidos, como em update_volume_view
+            return [(width - x, y, total - z) for x, y, z in points]
 
-        # =========================================================================
-        # RECORTE DAS TEXTURAS COM ORIENTAÇÕES CORRETAS
-        # =========================================================================
-
-        planes_config = []
-
-        # --- FACES Z (Topo e Fundo) ---
-        # CORREÇÃO: Topo (z=100) deve estar EM CIMA, Fundo (z=0) deve estar EMBAIXO
-        
-        # Topo (Z máximo) - AGORA EM CIMA
-        tex_top = self.manager.get_layer_at(iz_max - 1)
-        if tex_top is not None and tex_top.size > 0:
-            tex_top_cropped = tex_top[iy_min:iy_max, ix_min:ix_max]
-            
-            if tex_top_cropped.size > 0:
-                #tex_top_cropped = np.flipud(tex_top_cropped)
-                tex_top_cropped = np.rot90(tex_top_cropped, k=2)
-                
-                plane = pv.Plane(
-                    center=(cx, cy, cz - box_d/2),  # POSITIVO = CIMA
-                    direction=(0, 0, 1), 
-                    i_size=box_w, 
-                    j_size=box_h
-                )
-                planes_config.append(("Top", tex_top_cropped, plane))
-
-        # Fundo (Z mínimo) - AGORA EMBAIXO
-        tex_bot = self.manager.get_layer_at(iz_min)
-        if tex_bot is not None and tex_bot.size > 0:
-            tex_bot_cropped = tex_bot[iy_min:iy_max, ix_min:ix_max]
-            
-            if tex_bot_cropped.size > 0:
-                tex_bot_cropped = np.flipud(tex_bot_cropped)
-                
-                plane = pv.Plane(
-                    center=(cx, cy, cz + box_d/2),  # NEGATIVO = BAIXO
-                    direction=(0, 0, -1), 
-                    i_size=box_w, 
-                    j_size=box_h
-                )
-                planes_config.append(("Bottom", tex_bot_cropped, plane))
-
-
-        # --- FACES X (Esquerda e Direita) ---
-        # CORREÇÃO: Direita e Esquerda estavam trocados
-        
-        # Esquerda (X mínimo) - CORRIGIDO
-        tex_left = self.manager.get_slice_texture('x', xm)
-        if tex_left is not None and tex_left.size > 0:
-            tex_left_cropped = tex_left[iz_min:iz_max, iy_min:iy_max]
-            
-            if tex_left_cropped.size > 0:
-                tex_left_cropped = np.flipud(tex_left_cropped)
-                tex_left_cropped = np.rot90(tex_left_cropped, k=1)
-                
-                plane = pv.Plane(
-                    center=(cx + box_w/2, cy, cz),  # NEGATIVO = ESQUERDA
-                    direction=(-1, 0, 0), 
-                    i_size=box_d, 
-                    j_size=box_h
-                )
-                planes_config.append(("Left", tex_left_cropped, plane))
-
-        # Direita (X máximo) - CORRIGIDO
-        tex_right = self.manager.get_slice_texture('x', xM)
-        if tex_right is not None and tex_right.size > 0:
-            tex_right_cropped = tex_right[iz_min:iz_max, iy_min:iy_max]
-            
-            if tex_right_cropped.size > 0:
-                tex_right_cropped = np.rot90(tex_right_cropped, k=1)
-                
-                plane = pv.Plane(
-                    center=(cx - box_w/2, cy, cz),  # POSITIVO = DIREITA
-                    direction=(1, 0, 0), 
-                    i_size=box_d, 
-                    j_size=box_h
-                )
-                planes_config.append(("Right", tex_right_cropped, plane))
-
-
-        # --- FACES Y (Frente e Trás) ---
-        # CORREÇÃO: Frente estava rotacionada 90° e invertida, Trás estava rotacionada 90°
-        
-        # Frente (Y máximo) - CORRIGIDO com rotação
-        tex_front = self.manager.get_slice_texture('y', yM)
-        if tex_front is not None and tex_front.size > 0:
-            tex_front_cropped = tex_front[iz_min:iz_max, ix_min:ix_max]
-            
-            if tex_front_cropped.size > 0:
-                # CORREÇÃO: Rotação de 90° no sentido anti-horário + flipud
-                # rot90(k=1) = 90° anti-horário
-                tex_front_cropped = np.rot90(tex_front_cropped, k=1)
-                
-                plane = pv.Plane(
-                    center=(cx, cy + box_h/2, cz), 
-                    direction=(0, 1, 0), 
-                    i_size=box_d, 
-                    j_size=box_w
-                )
-                planes_config.append(("Front", tex_front_cropped, plane))
-
-        # Trás (Y mínimo) - CORRIGIDO com rotação
-        tex_back = self.manager.get_slice_texture('y', ym)
-        if tex_back is not None and tex_back.size > 0:
-            tex_back_cropped = tex_back[iz_min:iz_max, ix_min:ix_max]
-            
-            if tex_back_cropped.size > 0:
-                # CORREÇÃO: Rotação de 90° no sentido horário
-                # rot90(k=-1) = 90° horário = rot90(k=3) anti-horário
-                tex_back_cropped = np.rot90(tex_back_cropped, k=1)
-                tex_back_cropped = np.flipud(tex_back_cropped)
-                
-                plane = pv.Plane(
-                    center=(cx, cy - box_h/2, cz), 
-                    direction=(0, -1, 0), 
-                    i_size=box_d, 
-                    j_size=box_w
-                )
-                planes_config.append(("Back", tex_back_cropped, plane))
-
-
-        # 7. Renderização
-        for name, texture_array, plane in planes_config:
-            try:
-                tex = pv.numpy_to_texture(texture_array)
-                #tex.InterpolateOn() # <--- Isso ativa a interpolação linear (Bilinear filtering)
-                actor = self.plotter.add_mesh(
-                    plane, 
-                    texture=tex, 
-                    show_scalar_bar=False, 
-                    lighting=False,
-                    name=name,
-                    reset_camera = False
-                )
-                self.actors[name] = actor
-                
-            except Exception as e:
-                print(f"Erro ao renderizar plano {name}: {e}")
-                continue
+        order = ((0, 0), (1, 0), (1, 1), (0, 1))
+        across = [(x0, x1)[u] / width for u, _ in order], [(y0, y1)[v] / height for _, v in order]
+        along_y = [(y0, y1)[u] / height for u, _ in order], [v for _, v in order]
+        along_x = [(x0, x1)[u] / width for u, _ in order], [v for _, v in order]
+        first, last = (int(self.manager.layer_index(z)) for z in (z0, np.nextafter(z1, z0)))
+        for name, z, index in (("Bottom", z0, first), ("Top", z1, last)):
+            yield name, 'z', index, corners([((x0, x1)[u], (y0, y1)[v], z) for u, v in order]), across
+        for name, x, index in (("Left", x0, x0), ("Right", x1, x1 - 1)):
+            yield name, 'x', index, corners([(x, (y0, y1)[u], (z0, z1)[v]) for u, v in order]), along_y
+        for name, y, index in (("Back", y0, y0), ("Front", y1, y1 - 1)):
+            yield name, 'y', index, corners([((x0, x1)[u], y, (z0, z1)[v]) for u, v in order]), along_x
 
 # ====================================================================
 
+    def set_voxel_mode(self, active):
+        (self.btn_voxel_mode if active else self.btn_planes_mode).setChecked(True)
+        self.toggle_voxel_mode()
+
     def toggle_voxel_mode(self):
-        '''Alterna entre modo planos e voxels'''
-        if self.btn_voxel_mode.isChecked():
-            # ATIVANDO
-            self.visualization_mode = 'voxels'
-            self.btn_voxel_mode.setText("⬜ Desativar Voxels")
-            
-            # Habilita controles
-            self.threshold_spin.setEnabled(True)
-            self.resolution_spin.setEnabled(True)
-            self.limit_spin.setEnabled(True)
-            
-            # Atualiza já com os valores mostrados nos campos
-            self.on_voxel_param_changed()
-            
-        else:
-            # DESATIVANDO
-            self.visualization_mode = 'planes'
-            self.btn_voxel_mode.setText("Ativar Modo Voxel")
-            
-            # Desabilita controles
-            self.threshold_spin.setEnabled(False)
-            self.resolution_spin.setEnabled(False)
-            self.limit_spin.setEnabled(False)
-            
-            # Remove voxels
-            if self.voxel_actor:
-                self.plotter.remove_actor(self.voxel_actor)
-                self.voxel_actor = None
-            
-            self.voxel_info_label.setText("<i>Modo desativado</i>")
-            self.update_volume_view()
+        '''Passa para o modo marcado nos botões e mostra só os controles dele'''
+        voxels = self.btn_voxel_mode.isChecked()
+        self.visualization_mode = 'voxels' if voxels else 'planes'
+        self.faces_box.setVisible(not voxels)
+        self.voxel_box.setVisible(voxels)
+        if voxels:
+            self.on_voxel_param_changed()   # Já com os valores mostrados nos campos
+            return
+        self.voxel_builder.cancel()
+        if self.voxel_actor:
+            self.plotter.remove_actor(self.voxel_actor)
+            self.voxel_actor = None
+        self.update_volume_view()
 
     def on_voxel_param_changed(self):
         '''Callback para mudanças nos parâmetros'''
+        self.histogram.set_threshold(self.threshold_spin.value())
         if self.visualization_mode == 'voxels':
             self.voxel_threshold = self.threshold_spin.value()
             self.voxel_resolution = self.resolution_spin.value()
             self.voxel_limit = self.limit_spin.value()
             self.update_voxel_view()
 
+    def preview_threshold(self, value):
+        """Durante o arraste no histograma: só os números. Os voxels são refeitos ao soltar."""
+        self.threshold_spin.blockSignals(True)
+        self.threshold_spin.setValue(value)
+        self.threshold_spin.blockSignals(False)
+        self.show_share(self.histogram.fraction())
+
+    def show_share(self, solid):
+        self.shareValue.setText(f"{number(solid * 100, 2)}%")
+        self.belowValue.setText(f"{number(100 - solid * 100, 2)}%")
+
+    def update_histogram(self):
+        if self.manager.volume is not None and self.manager.is_grayscale:
+            self.histogram.set_values(tone_histogram(
+                self.manager.volume, self.manager.z_thicknesses, self.get_cut_box()))
+
     def update_voxel_view(self):
-        '''Renderiza voxels'''
+        '''
+        Refaz os voxels do recorte atual. Uma malha grande é calculada em segundo plano;
+        até ela ficar pronta, aparece uma prévia com voxels maiores.
+        '''
         if self.manager.volume is None or not self.manager.is_grayscale:
             return
 
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        try:
-            with self.single_render():
-                self._draw_voxels()
-        finally:
-            QApplication.restoreOverrideCursor()
+        self.histogram_timer.start()
+        self._show_voxels(*self.voxel_builder.start(self._voxel_request()))
 
-    def _draw_voxels(self):
+    def _voxel_request(self):
+        return VoxelRequest(self.manager.volume, self.manager.z_edges, self.get_cut_box(),
+                            self.voxel_threshold, self.voxel_resolution, self.voxel_limit)
+
+    def _show_voxels(self, mesh, stats):
+        """stats é None quando a malha é só uma prévia, ou o erro que impediu a completa."""
+        if self.visualization_mode != 'voxels':
+            return      # O modo foi desligado enquanto a malha era calculada
+        with self.single_render():
+            self._draw_voxels(mesh)
+            self.apply_z_scale()
+        if stats is None:
+            self.voxel_info_label.setText(tr("Calculando…"))
+        elif isinstance(stats, Exception):
+            self.voxel_info_label.setText(tr("Não foi possível montar os voxels:\n{error}", error=stats))
+        elif mesh is None:
+            self.show_share(0.0)
+            self.voxel_info_label.setText(tr("Nenhum px chega a este tom. Diminua o limiar."))
+        else:
+            self.show_share(stats['solid'])
+            text = tr("{n} faces.", n=QLocale().toString(stats['faces']))
+            if stats['resolution'] > self.voxel_resolution:
+                text += " " + tr("Voxel aumentado para {size} px, para caber no limite.", size=stats['resolution'])
+            self.voxel_info_label.setText(text)
+
+    def _draw_voxels(self, mesh):
         # Remove planos
         for actor in self.actors.values():
             self.plotter.remove_actor(actor)
@@ -2012,172 +673,732 @@ class VolumeWidget(QWidget):
             self.plotter.remove_actor(self.voxel_actor)
             self.voxel_actor = None
 
-        voxel_mesh, stats = self._generate_voxel_mesh()
-
-        if voxel_mesh is None:
-            self.voxel_info_label.setText("<b style='color:red;'>Nenhum voxel!</b><br>Reduza threshold.")
-            return
-
-        self.voxel_actor = self.plotter.add_mesh(
-            voxel_mesh,
-            color='white',
-            show_edges=False,
-            lighting=True,
-            reset_camera=False
-        )
-
-        message = f"Voxel de {stats['resolution']} px"
-        if stats['resolution'] > self.voxel_resolution:
-            message += f" (reduzida de {self.voxel_resolution} px para caber no limite)"
-
-        self.voxel_info_label.setText(
-            f"<b>Acima do threshold:</b> {stats['solid']:.2%}<br>"
-            f"<b>Abaixo (ex.: poros escuros):</b> {1 - stats['solid']:.2%}<br>"
-            f"<b>Faces:</b> {stats['faces']:,}<br>"
-            f"<small>{message}</small>"
-        )
+        if mesh is not None:
+            self.voxel_actor = self.plotter.add_mesh(
+                mesh,
+                color='white',
+                show_edges=False,
+                lighting=True,
+                reset_camera=False
+            )
 
     def _generate_voxel_mesh(self):
-        """Gera a malha dos voxels do recorte atual. Retorna (mesh, stats)."""
-        box = self.get_cut_box()
-        z_edges = np.concatenate([[0], self.manager.z_cumulative])
-
-        surface = build_voxel_surface(
-            self.manager.volume, z_edges, box,
-            self.voxel_threshold, self.voxel_resolution, self.voxel_limit
-        )
-        if surface is None:
-            return None, None
-
-        points, quads, resolution = surface
-
-        # Mesma orientação do modo de planos (X e Z invertidos)
-        points[:, 0] = self.manager.dims[2] - points[:, 0]
-        points[:, 2] = self.manager.total_z_height - points[:, 2]
-
-        stats = {
-            'solid': solid_fraction(self.manager.volume, z_edges, box, self.voxel_threshold),
-            'faces': len(quads),
-            'resolution': resolution
-        }
-        return pv.PolyData.from_regular_faces(points, quads), stats
+        """Malha dos voxels do recorte atual, sem segundo plano. Retorna (mesh, stats)."""
+        return build_mesh(self._voxel_request())
 
     def on_scale_changed(self):
         """Atualiza o scale_manager quando valores mudam"""
-        self.scale_manager.set_scale(
-            'x', 
-            self.scale_x_spin.value(), 
-            self.unit_x_combo.currentText()
-        )
-        self.scale_manager.set_scale(
-            'y', 
-            self.scale_y_spin.value(), 
-            self.unit_y_combo.currentText()
-        )
-        self.scale_manager.set_scale(
-            'z', 
-            self.scale_z_spin.value(), 
-            self.unit_z_combo.currentText()
-        )
-    
-    def apply_scale_to_model(self):
+        scale = self.scale_manager
+        scale.set_scale('x', self.scale_x_spin.value(), self.unit_x_combo.currentText())
+        scale.set_scale('y', self.scale_y_spin.value(), self.unit_y_combo.currentText())
+        same = (scale.scale_x, scale.unit_x) == (scale.scale_y, scale.unit_y)
+        x, y = with_unit(scale.scale_x, scale.unit_x), with_unit(scale.scale_y, scale.unit_y)
+        self.pixelValue.setText(tr("não definido") if scale.unit_x not in METERS else x if same else f"{x} × {y}")
+        self.update_exaggeration()
+        self.scale_changed.emit()
+
+    def set_heights(self, step, unit):
+        """Alturas por px interno do volume e a unidade delas, que vêm da área Imagens."""
+        self.scale_manager.z_step, self.scale_manager.height_unit = step, unit
+        self.heightUnitValue.setText(unit or tr("não definida"))
+        self.update_exaggeration()
+
+    def set_exaggeration(self, value):
+        """None: automático."""
+        self.auto_exaggeration = value is None
+        if value is not None:
+            self.scale_manager.exaggeration = value
+        self.update_exaggeration()
+
+    def update_exaggeration(self):
+        """Refaz o exagero automático e a altura desenhada. As texturas e a malha são as mesmas."""
+        scale, before = self.scale_manager, self.drawn_z
+        if self.auto_exaggeration and self.manager.volume is not None:
+            scale.exaggeration = scale.auto_exaggeration(
+                float(self.manager.total_z_height), max(self.manager.dims[1:3]))
+        self.exaggerationSpin.blockSignals(True)
+        self.exaggerationSpin.setValue(scale.exaggeration)
+        self.exaggerationSpin.blockSignals(False)
+        self.show_measurement()
+        self.drawn_z = scale.z_factor()
+        if self.drawn_z == before:
+            self.show_exaggeration()
+            return
+        with self.single_render():
+            self.apply_z_scale()
+            self.measurement_tool.redraw()
+            self.show_exaggeration()
+            if self.framed:
+                self.plotter.reset_camera()     # Mesma direção, com o volume inteiro na tela
+
+    def apply_z_scale(self):
+        """Estica em Z o que está desenhado. Não chama render()."""
+        for actor in (*self.actors.values(), self.voxel_actor):
+            if actor:
+                actor.scale = (1, 1, self.scale_manager.z_factor())
+
+    def show_exaggeration(self):
+        scale = self.scale_manager
+        times = number(scale.exaggeration)
+        if not scale.z_is_known:
+            note = tr("Falta a escala da foto ou a unidade das alturas para saber a proporção real.")
+            label = tr("Z sem proporção definida")
+        elif scale.exaggeration == 1:
+            note, label = tr("Mesma proporção da amostra."), tr("Z em proporção real")
+        else:
+            note = tr("A altura está desenhada {times} vezes a real. As medidas não mudam.", times=times)
+            label = tr("Exagero de Z: {times}×", times=times)
+        self.exaggerationNote.setText(note)
+        self.realButton.setEnabled(scale.exaggeration != 1)
+        self.autoButton.setEnabled(not self.auto_exaggeration)
+        # O aviso fica no 3D para aparecer também em uma captura de tela
+        self.plotter.add_text(label, position='upper_left', font_size=theme.px(8), color=theme.current.text,
+                              name='exaggeration', render=False)
+
+    def real_geometry(self):
         """
-        Aplica fatores de escala ao modelo 3D no PyVista.
-        Isso distorce o modelo para refletir escalas reais.
+        (dx, dy, espessura de cada camada, unidade), em tamanho real e sem o exagero.
+        None se não há volume, escala da foto ou unidade das alturas.
         """
-        scale_x, scale_y, scale_z = self.scale_manager.get_scale_factors()
-        
-        # Aplica transformação de escala usando a propriedade nativa do PyVista
-        for actor in self.actors.values():
-            actor.scale = (scale_x, scale_y, scale_z)
-        
-        # Se tem voxel, aplica também
-        if self.voxel_actor:
-            self.voxel_actor.scale = (scale_x, scale_y, scale_z)
-        
-        self.plotter.render()
-        print(f"Escala aplicada: X={scale_x:.3f}, Y={scale_y:.3f}, Z={scale_z:.3f}")
+        if self.manager.volume is None:
+            return None
+        return self.scale_manager.real_sizes(self.manager.z_thicknesses)
+
+    def set_pixel_size(self, size, unit):
+        """ Define a escala de X e Y, que vêm da foto. Z depende das profundidades. """
+        for spin, combo in ((self.scale_x_spin, self.unit_x_combo), (self.scale_y_spin, self.unit_y_combo)):
+            spin.setValue(size)
+            combo.setCurrentText(unit)
+
+    def rescale_pixels(self, ratio):
+        """ Mantém as medidas certas quando o tamanho das imagens muda. """
+        for spin, combo in ((self.scale_x_spin, self.unit_x_combo), (self.scale_y_spin, self.unit_y_combo)):
+            if combo.currentText() != "px":
+                spin.setValue(spin.value() * ratio)
+
+    def get_state(self):
+        return {
+            'cuts': {axis: [float(v) for v in cut] for axis, cut in self.cut_ranges.items()},
+            # Dois campos, para versões anteriores do programa abrirem o projeto
+            'interpolation': self.interpolCombo.currentData() != 'none',
+            'interpolation_mode': self.interpolCombo.currentData() if self.interpolCombo.currentIndex() else 'adaptive',
+            'voxel_mode': self.btn_voxel_mode.isChecked(),
+            'voxel_threshold': self.threshold_spin.value(),
+            'voxel_resolution': self.resolution_spin.value(),
+            'voxel_limit': self.limit_spin.value(),
+            'scale': {
+                'x': [self.scale_x_spin.value(), self.unit_x_combo.currentText()],
+                'y': [self.scale_y_spin.value(), self.unit_y_combo.currentText()],
+                # Não é lido aqui: o que a versão anterior precisa para medir igual
+                'z': [1 / self.height_pixels(), self.scale_manager.height_unit or "px"],
+            },
+            'exaggeration': None if self.auto_exaggeration else self.scale_manager.exaggeration,
+        }
+
+    def height_pixels(self):
+        """Quantos px de altura desenhada vale 1 unidade de altura: o Fator Z das versões anteriores."""
+        return self.scale_manager.pixels_per_height() * self.scale_manager.exaggeration
+
+    def get_camera(self):
+        return [[float(v) for v in vector] for vector in self.plotter.camera_position]
+
+    def set_state(self, state, layers, camera=None):
+        """ As imagens já devem estar na pasta do stack. Desenha uma vez, no final. """
+        self.clear_measurement()
+        if self.btn_voxel_mode.isChecked(): # Remove os voxels do trabalho anterior
+            self.set_voxel_mode(False)
+        self.auto_exaggeration = state['exaggeration'] is None
+        self.scale_manager.exaggeration = state['exaggeration'] or 1.0
+
+        widgets = (*self.sliders.values(), self.interpolCombo,
+                   self.threshold_spin, self.resolution_spin, self.limit_spin)
+        for widget in widgets:
+            widget.blockSignals(True)
+        for axis, slider in self.sliders.items():
+            slider.setValue(tuple(round(v / 100 * slider.maximum()) for v in state['cuts'][axis]))
+            self.cut_ranges[axis] = tuple(state['cuts'][axis])
+            self.show_cut(axis)
+        self.wholeButton.setEnabled(any(cut != (0, 100) for cut in self.cut_ranges.values()))
+        self.interpolCombo.setCurrentIndex(self.interpolCombo.findData(
+            state['interpolation_mode'] if state['interpolation'] else 'none'))
+        self.threshold_spin.setValue(state['voxel_threshold'])
+        self.resolution_spin.setValue(state['voxel_resolution'])
+        self.limit_spin.setValue(state['voxel_limit'])
+        for widget in widgets:
+            widget.blockSignals(False)
+
+        for axis, spin, combo in (('x', self.scale_x_spin, self.unit_x_combo),
+                                  ('y', self.scale_y_spin, self.unit_y_combo)):
+            spin.setValue(state['scale'][axis][0])
+            combo.setCurrentText(state['scale'][axis][1])
+
+        self.memory = layers or None
+        self.framed = False
+        self.manager.volume = None
+        self.manager.is_grayscale = False
+        self.sync_interpol()
+        self.reload_volume()
+        if state['voxel_mode'] and self.btn_voxel_mode.isEnabled():
+            self.set_voxel_mode(True)
+        if camera:
+            self.plotter.camera_position = camera
+            self.plotter.render()
 
     def start_measurement(self):
-        if self.measurement_tool is None:
-            self.measurement_tool = MeasurementTool(self.plotter, self.scale_manager)
-        
+        if self.measurement_tool.measuring:     # Clicar de novo desiste
+            self.clear_measurement()
+            return
         self.measurement_tool.start_measurement()
-        self.measure_result.setText("<b>Clique 2 pontos no modelo 3D</b>")
-        
-        print("Modo medição ativado. Clique 2 pontos no modelo.")
-    def clear_measurement(self):
-        if self.measurement_tool:
-            self.measurement_tool.clear_measurement()
-        self.measure_result.setText("<i>Medição limpa</i>")
-        
+        self.show_measurement()
 
-    
+    def clear_measurement(self):
+        self.measurement_tool.clear_measurement()
+        self.show_measurement()
+
+    def show_measurement(self):
+        tool, result = self.measurement_tool, self.measurement_tool.result()
+        self.measureValues.setVisible(result is not None)
+        self.btn_measure.setChecked(tool.measuring)
+        self.btn_clear_measure.setEnabled(tool.measuring or bool(tool.points))
+        note = ""
+        if result:
+            for key, label in self.measureFields.items():
+                label.setText(with_unit(*result[key]) if result[key] else "–")
+            if not result['total']:
+                note = tr("Para somar os três eixos, defina a escala da foto e a unidade das alturas na área Imagens.")
+        elif tool.missed:
+            note = tr("O clique não pegou o volume. Clique sobre ele.")
+        elif tool.measuring:
+            note = (tr("Agora, clique no segundo ponto.") if tool.points else
+                    tr("Clique em dois pontos do volume. Arrastar continua girando."))
+        self.measure_result.setText(note)
+        self.measure_result.setVisible(bool(note))
+        if note or result:      # O painel rola: o resultado não pode ficar fora da tela
+            QTimer.singleShot(0, self, lambda: self.controls_scroll.ensureWidgetVisible(
+                self.measure_result if note else self.measureValues))
 
 ####### JANELA PRINCIPAL #######
+
+IMAGES, VOLUME = 0, 1       # Páginas de self.areas
+
+
+def upgrade_state(state):
+    """
+    Projetos de antes do exagero separado: o Fator Z misturava a unidade e o exagero.
+    O volume abre com a mesma altura de antes na tela.
+    """
+    depth, volume = state['depth'], state['volume']
+    if 'exaggeration' in volume:
+        return
+    size, unit = volume['scale']['z']
+    # A escala de Z só dizia a unidade das alturas quando era 1 dividido pelo Fator Z
+    depth['height_unit'] = unit if unit in METERS and abs(size * depth['factor'] - 1) < 0.05 else ""
+    scale = ScaleManager()
+    scale.set_scale('x', *volume['scale']['x'])
+    scale.height_unit = depth['height_unit']
+    volume['exaggeration'] = depth['factor'] / scale.pixels_per_height()
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Rec3D")
-        self.resize(1000, 700)
+        self.setWindowIcon(QIcon(os.path.join(os.path.dirname(__file__), 'icon.ico')))
+        theme.load_fonts()
+        theme.apply(preferences.load()['dark'])
+        self.resize(theme.px(1280), theme.px(700))
 
-        self.setWindowIcon(QIcon("icon.ico"))
+        self.project_path = None
+        self.volume_images = None       # Fotos que o volume está mostrando
+        self.volume_layers = None       # Alturas que o volume está mostrando
+        self.pores_state = copy.deepcopy(DEFAULTS)
+        self.pores_window = None
 
-        # 1. O StackedWidget (O "Baralho" de telas)
-        self.stack = QStackedWidget()
-        self.setCentralWidget(self.stack)
-
-        # 2. Instancia as suas telas
-        self.page_import = ImportWidget()
-        self.page_depth = DepthWidget()
+        self.layer_panel = LayerPanel()
+        self.page_images = ImagesArea(self.layer_panel)
         self.page_volume = VolumeWidget()
+        self.start_page = StartPage()
 
-        # 3. Adiciona as telas ao baralho
-        self.stack.addWidget(self.page_import) # Índice 0
-        self.stack.addWidget(self.page_depth)  # Índice 1
-        self.stack.addWidget(self.page_volume) # Índice 2
+        # Área de trabalho: camadas à esquerda, Imagens ou Volume no resto
+        self.areas = QStackedWidget()
+        self.areas.addWidget(self.page_images)
+        self.areas.addWidget(self.page_volume)
+        work = QWidget()
+        work_layout = QVBoxLayout(work)
+        work_layout.setContentsMargins(0, 0, 0, 0)
+        work_layout.setSpacing(0)
+        columns = QHBoxLayout()
+        columns.addWidget(self.layer_panel)
+        columns.addWidget(self.areas, stretch=1)
+        work_layout.addLayout(columns, stretch=1)
+        work_layout.addWidget(self._build_footer())
 
+        self.screens = QStackedWidget()
+        self.screens.addWidget(self.start_page)
+        self.screens.addWidget(work)
 
-        # 4. Criação da Barra de Ferramentas (Menu Superior) para Navegar
-        toolbar = QToolBar("Navegação")
-        self.addToolBar(toolbar)
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._build_header())
+        layout.addWidget(self.screens, stretch=1)
+        self.setCentralWidget(central)
 
-        # Ação: Ir para Importação
-        btn_go_import = QAction("Importar Imagens", self)
-        btn_go_import.triggered.connect(lambda: self.stack.setCurrentIndex(0))
-        toolbar.addAction(btn_go_import)
+        self.start_page.new_project.connect(self.choose_folder)
+        self.start_page.open_project.connect(self.choose_and_open)
+        self.start_page.open_example.connect(self.open_example)
+        self.start_page.open_recent.connect(self.open_recent)
+        self.page_images.folder_opened.connect(self.on_folder_opened)
+        self.page_images.images_changed.connect(self.update_footer)
+        self.page_images.heights_changed.connect(self.update_footer)
+        self.page_images.position_changed.connect(self.positionLabel.setText)
+        self.page_images.message.connect(self.show_message)
+        self.page_images.scale_defined.connect(self.on_scale_defined)
+        self.page_images.pixel_size_changed.connect(self.page_volume.rescale_pixels)
+        self.page_volume.scale_changed.connect(self.on_scale_changed)
+        self.page_volume.grayscale_requested.connect(self.convert_for_voxels)
+        self.page_volume.pores_requested.connect(self.open_pores)
 
-        # Ação: Ir para Dados
-        btn_go_volume = QAction("Dados de Profundidade", self)
-        btn_go_volume.triggered.connect(self.go_to_depth_page)
-        toolbar.addAction(btn_go_volume)
+        self.on_scale_changed()
+        self.saved_signature = self.signature()
+        self.show_start()
+        # Confere se há algo a salvar sem depender de cada botão avisar
+        self.saved_timer = QTimer(self, interval=1500)
+        self.saved_timer.timeout.connect(self.update_saved)
+        self.saved_timer.start()
 
-        # Ação: Ir para Volue
-        btn_go_volume = QAction("Volume e Reconstrução", self)
-        btn_go_volume.triggered.connect(lambda: self.stack.setCurrentIndex(2))
-        toolbar.addAction(btn_go_volume)
+    ### Construção da tela
 
+    def _build_header(self):
+        header = QFrame()
+        header.setObjectName('header')
+        layout = QGridLayout(header)
+        layout.setContentsMargins(theme.px(12), theme.px(7), theme.px(12), theme.px(7))
+        layout.setColumnStretch(0, 1)
+        layout.setColumnStretch(2, 1)
 
-        # Começa na tela de importação
-        self.stack.setCurrentIndex(0)
+        self.fileMenu = QMenu(self)
+        self.work_actions = []
+        for text, shortcut, slot, needs_images in self._menu_items():
+            if text is None:
+                self.fileMenu.addSeparator()
+                continue
+            action = self.fileMenu.addAction(text)
+            if shortcut:
+                action.setShortcut(QKeySequence(shortcut))
+            action.triggered.connect(lambda _, run=slot: run())
+            self.addAction(action)      # O atalho vale com o menu fechado
+            if needs_images:
+                self.work_actions.append(action)
 
-        #self.page_import.folder_selected.connect(self.page_volume.set_path)
+        left = QHBoxLayout()
+        left.setSpacing(theme.px(12))
+        self.logo = QLabel()
+        self.logo.setPixmap(theme.logo(theme.px(28)))
+        left.addWidget(self.logo)
+        self.fileButton = QToolButton()
+        self.fileButton.setText(tr("Arquivo"))
+        self.fileButton.setMenu(self.fileMenu)
+        self.fileButton.setPopupMode(QToolButton.InstantPopup)
+        left.addWidget(self.fileButton)
+        self.projectLabel = QLabel()
+        self.projectLabel.setObjectName('title')
+        left.addWidget(self.projectLabel)
+        self.savedLabel = QLabel()
+        self.savedLabel.setObjectName('muted')
+        left.addWidget(self.savedLabel)
+        left.addStretch()
+        layout.addLayout(left, 0, 0)
 
-        self.page_depth.depth_data.connect(self.page_volume.receive_geometry_data)
+        self.nav = QWidget()
+        nav = QHBoxLayout(self.nav)
+        nav.setContentsMargins(0, 0, 0, 0)
+        nav.setSpacing(theme.px(4))
+        group = QButtonGroup(self)
+        self.imagesButton = QPushButton(tr("Imagens"), clicked=lambda: self.show_area(IMAGES))
+        self.volumeButton = QPushButton(tr("Volume"), clicked=lambda: self.show_area(VOLUME))
+        for button in (self.imagesButton, self.volumeButton):
+            button.setCheckable(True)
+            button.setMinimumWidth(theme.px(96))
+            group.addButton(button)
+            nav.addWidget(button)
+        layout.addWidget(self.nav, 0, 1)
 
-#
-    
-    def go_to_depth_page(self):
-        self.page_depth.load_table()
-        self.stack.setCurrentIndex(1)
+        right = QHBoxLayout()
+        right.setSpacing(theme.px(8))
+        right.addStretch()
+        self.themeButton = QPushButton(clicked=self.toggle_theme)
+        self.themeButton.setText(tr("Modo claro") if theme.current.dark else tr("Modo escuro"))
+        self.languageButton = LanguageButton()
+        self.languageButton.chosen.connect(self.change_language)
+        right.addWidget(self.languageButton)
+        right.addWidget(self.themeButton)
+        self.saveButton = QPushButton(tr("Salvar projeto"), clicked=lambda: self.save())
+        self.saveButton.setObjectName('primary')
+        right.addWidget(self.saveButton)
+        layout.addLayout(right, 0, 2)
+        return header
 
-    #def update_volume_path(self, path):
-        # Essa função age como uma ponte
-        #print(f"Caminho selecionado: {path}")
-        
-        # Atualiza a tela de volume
-        #self.page_volume.set_path(path)
+    def _menu_items(self):
+        """(texto, atalho, ação, só com imagens abertas); texto None é um separador."""
+        images = self.page_images
+        return (
+            (tr("Novo projeto a partir de uma pasta…"), "Ctrl+N", self.choose_folder, False),
+            (tr("Abrir projeto…"), "Ctrl+O", self.choose_and_open, False),
+            (tr("Salvar projeto"), "Ctrl+S", self.save, True),
+            (tr("Salvar como…"), "Ctrl+Shift+S", self.save_as, True),
+            (None, None, None, None),
+            (tr("Importar alturas (CSV)…"), None, images.import_csv, True),
+            (tr("Exportar alturas (CSV)…"), None, images.export_csv, True),
+            (tr("Exportar GIF das imagens…"), None, images.open_gif_dialog, True),
+            (tr("Exportar volume, malha ou imagem…"), None, self.open_export, True),
+            (None, None, None, None),
+            (tr("Medir poros…"), "Ctrl+M", self.open_pores, True),
+            (None, None, None, None),
+            (tr("Tela inicial"), None, self.show_start, True),
+        )
+
+    def _build_footer(self):
+        footer = QFrame()
+        footer.setObjectName('footer')
+        layout = QHBoxLayout(footer)
+        layout.setContentsMargins(theme.px(12), theme.px(6), theme.px(12), theme.px(6))
+        layout.setSpacing(theme.px(20))
+        self.countLabel, self.heightsLabel, self.alignLabel, self.scaleLabel, self.messageLabel, self.positionLabel = (
+            QLabel() for _ in range(6))
+        for label in (self.countLabel, self.heightsLabel, self.alignLabel, self.scaleLabel, self.messageLabel):
+            layout.addWidget(label)
+        layout.addStretch()
+        layout.addWidget(self.positionLabel)
+        self.message_timer = QTimer(self, interval=6000, singleShot=True)
+        self.message_timer.timeout.connect(self.messageLabel.clear)
+        return footer
+
+    ### Navegação
+
+    def show_start(self):
+        """ A tela inicial não fecha o trabalho: Imagens e Volume continuam como estão. """
+        self.start_page.refresh()
+        self.screens.setCurrentIndex(0)
+        self.update_header()
+
+    def show_area(self, area):
+        if area == VOLUME:
+            self.update_volume()
+        self.screens.setCurrentIndex(1)
+        self.areas.setCurrentIndex(area)
+        (self.imagesButton, self.volumeButton)[area].setChecked(True)
+        self.update_header()
+
+    def update_header(self):
+        has_images = bool(self.page_images.names())
+        working = self.screens.currentIndex() == 1
+        self.nav.setVisible(has_images)
+        self.saveButton.setVisible(has_images)
+        for action in self.work_actions:
+            action.setEnabled(has_images)
+        # Na tela inicial, os dois botões levam de volta ao trabalho aberto
+        for button in (self.imagesButton, self.volumeButton):
+            button.group().setExclusive(working)
+            if not working:
+                button.setChecked(False)
+        folder = self.page_images.selected_dir
+        name = self.project_path.stem if self.project_path else Path(folder).name if folder else tr("Sem nome")
+        self.projectLabel.setText(name if has_images else "")
+        self.update_saved()
+
+    def update_saved(self):
+        if background.is_running():     # As fotos estão no meio de uma mudança
+            return
+        try:
+            photos.check()
+        except OSError as error:
+            QMessageBox.critical(self, tr("Erro"), tr("Uma foto não pôde ser gravada:\n{error}", error=error))
+        current = self.signature()
+        self.savedLabel.setText("" if current is None else
+                                tr("salvo") if current == self.saved_signature else tr("alterações não salvas"))
+
+    def update_footer(self):
+        names, heights = self.page_images.names(), self.page_images.height_values()
+        self.countLabel.setText(tr("{n} imagens", n=len(names)))
+        self.heightsLabel.setText(tr("{n} de {total} alturas", n=sum(h is not None for h in heights),
+                                     total=len(names)))
+        self.alignLabel.setText(self.page_images.alignment_summary()[0])
+        self.update_saved()
+
+    def show_message(self, text):
+        self.messageLabel.setText(f"<b>{text}</b>")
+        self.message_timer.start()
+
+    def toggle_theme(self):
+        dark = theme.apply(not theme.current.dark).dark
+        self.themeButton.setText(tr("Modo claro") if dark else tr("Modo escuro"))
+        self.logo.setPixmap(theme.logo(theme.px(28)))
+        self.start_page.apply_theme()
+        self.page_images.update_theme()
+        self.page_volume.update_theme()
+        preferences.save(dark=dark)
+
+    def change_language(self, code):
+        """ Abre outra janela no idioma escolhido, com o mesmo trabalho, e fecha esta. """
+        # Um trabalho em andamento continuaria apontando para a janela antiga
+        if code == i18n.current() or background.is_running():
+            return
+        self.page_images.store_height()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            apply_language(code)
+            preferences.save(language=code)
+            # Guardada aqui para a janela nova continuar existindo depois desta função
+            self.successor = MainWindow()
+            self.successor.take_over(self)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def take_over(self, old):
+        """ Continua o trabalho da janela old, que deixa de aparecer. """
+        if old.page_images.names():
+            volume = old.page_volume
+            if old.pores_window is not None:
+                old.pores_window.close()
+            row, area = old.layer_panel.row(), old.areas.currentIndex()
+            self.restore_state({**copy.deepcopy(old.get_state()), 'camera': volume.get_camera() if volume.framed else None})
+            self.layer_panel.imageList.setCurrentRow(row)
+            self.saved_signature = old.saved_signature
+            self.set_project_path(old.project_path)
+            if old.screens.currentIndex() == 1:
+                self.show_area(area)
+        self.setGeometry(old.geometry())
+        self.setWindowState(old.windowState())
+        self.show()
+        old.saved_timer.stop()
+        old.page_volume.voxel_builder.cancel()
+        old.page_volume.plotter.close()
+        old.page_volume.manager.volume = None   # Libera a memória das fotos
+        old.hide()      # close() perguntaria se quer salvar
+
+    ### Escala e volume
+
+    def on_scale_defined(self, size, unit):
+        self.page_volume.set_pixel_size(size, unit)
+        self.show_message(tr("Escala de X e Y: {size} {unit}/px", size=significant(size), unit=unit))
+
+    def on_scale_changed(self):
+        """ O volume guarda a escala; a área Imagens usa a de X e Y para medir. """
+        scale = self.page_volume.scale_manager
+        same_unit = scale.unit_x == scale.unit_y
+        pixel = (scale.scale_x, scale.scale_y, scale.unit_x) if same_unit and scale.unit_x != "px" else (1.0, 1.0, "px")
+        self.page_images.set_pixel(*pixel)
+        self.scaleLabel.setText(tr("Sem escala") if pixel[2] == "px" else f"{significant(pixel[0])} {pixel[2]}/px")
+
+    def image_files(self):
+        """ Nome e versão das fotos: muda quando alguma é alterada. """
+        return [(f.name, photos.stamp(f)) for f in self.page_images.files()]
+
+    def convert_for_voxels(self):
+        self.page_images.run_grayscale()
+        self.update_volume()
+
+    def update_volume(self):
+        """ Leva ao volume o que mudou na área Imagens, e só o que mudou. """
+        self.page_images.store_height()
+        self.page_volume.set_heights(*self.page_images.height_step())
+        images, layers = self.image_files(), self.page_images.layers()
+        if not images or (images == self.volume_images and layers == self.volume_layers):
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            if images != self.volume_images:
+                self.page_volume.memory = layers
+                self.page_volume.reload_volume()
+            else:
+                self.page_volume.receive_geometry_data(layers)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.volume_images, self.volume_layers = images, layers
+
+    ### Poros e exportação
+
+    def open_pores(self):
+        self.show_area(VOLUME)
+        if self.pores_window is None or not self.pores_window.isVisible():
+            self.pores_window = PoresWindow(self.page_volume, self.page_images, self.pores_state,
+                                            self.update_volume, self)
+        self.pores_window.show()
+        self.pores_window.raise_()
+        self.pores_window.activateWindow()
+
+    def set_pores_state(self, state=None):
+        """ Outro trabalho: a janela dos poros mostrava o anterior. """
+        if self.pores_window is not None:
+            self.pores_window.close()
+            self.pores_window = None
+        self.pores_state = {**copy.deepcopy(DEFAULTS), **(state or {})}
+
+    def open_export(self):
+        self.show_area(VOLUME)
+        ExportDialog(self.page_volume, self.page_images, self).exec()
+
+    ### Projeto
+
+    def get_state(self):
+        return {
+            'import': self.page_images.get_state(),
+            'depth': {**self.page_images.get_depth_state(), 'factor': self.page_volume.height_pixels()},
+            'volume': self.page_volume.get_state(),
+            'pores': self.pores_state,
+        }
+
+    def signature(self):
+        """ Resumo do trabalho atual, para saber se há algo que não foi salvo. """
+        files, state = self.image_files(), self.get_state()
+        # Dependem do exagero automático, que só é calculado ao abrir o Volume. Olhar não é mudança
+        del state['depth']['factor'], state['volume']['scale']['z']
+        return json.dumps([state, files]) if files else None
+
+    def set_project_path(self, path):
+        self.project_path = Path(path) if path else None
+        self.setWindowTitle(f"Rec3D - {self.project_path.name}" if path else "Rec3D")
+        self.update_header()
+
+    def choose_folder(self):
+        if not self.confirm_discard():
+            return
+        folder = QFileDialog.getExistingDirectory(self, tr("Pasta com as fotos das camadas"))
+        if folder:
+            self.page_images.open_folder(folder)
+
+    def open_example(self):
+        if self.confirm_discard():
+            self.page_images.open_folder(Path.home() / "Documents" / "Rec3D" / "example_stack")
+
+    def on_folder_opened(self, _):
+        # Outra pasta é outro trabalho: Salvar não pode sobrescrever o projeto aberto
+        self.page_volume.framed = False
+        self.set_pores_state()
+        self.set_project_path(None)
+        self.show_area(IMAGES)
+
+    def save(self):
+        """ Salva no projeto aberto. Retorna True se o arquivo foi gravado. """
+        if self.project_path is None:
+            return self.save_as()
+        return self.write_project(self.project_path)
+
+    def save_as(self):
+        folder = self.page_images.selected_dir
+        suggestion = self.project_path or (f"{Path(folder).name}.rec3d" if folder else tr("projeto.rec3d"))
+        path, _ = QFileDialog.getSaveFileName(
+            self, tr("Salvar projeto"), str(suggestion), tr("Projeto Rec3D (*.rec3d)"))
+        if not path:
+            return False
+        if not path.lower().endswith(".rec3d"):
+            path += ".rec3d"
+            if Path(path).exists() and QMessageBox.question(
+                    self, tr("Salvar projeto"), tr("{name} já existe. Substituir?", name=Path(path).name)) != QMessageBox.Yes:
+                return False
+        return self.write_project(path)
+
+    def write_project(self, path):
+        images = self.page_images
+        images.store_height()
+        if not images.names():
+            QMessageBox.information(self, tr("Salvar projeto"), tr("Abra as imagens antes de salvar."))
+            return False
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            state = self.get_state()
+            state['camera'] = self.page_volume.get_camera() if self.page_volume.manager.volume is not None else None
+            # Números das três telas antigas, para o arquivo abrir em qualquer versão
+            state['page'] = 2 if self.areas.currentIndex() == VOLUME else 0
+            background.run(lambda progress: save_project(
+                path, state, images.stack_dir, images.backup_dir, images.uncropped_dir),
+                           self, tr("Salvando o projeto…"))
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, tr("Erro"), tr("O projeto não foi salvo:\n{error}", error=e))
+            return False
+        QApplication.restoreOverrideCursor()
+        self.saved_signature = self.signature()
+        self.set_project_path(path)
+        self.remember_project()
+        self.show_message(tr("Projeto salvo"))
+        return True
+
+    def remember_project(self):
+        """ Põe o projeto atual nos recentes da tela inicial. """
+        files, heights = self.page_images.files(), self.page_images.height_values()
+        filled = sum(h is not None for h in heights)
+        info = {'images': len(files), 'heights': filled}
+        preferences.add_recent(self.project_path, info, encode_thumbnail(read_thumbnails(files[:1], 128, 96)[0]))
+
+    def choose_and_open(self):
+        if not self.confirm_discard():
+            return
+        path, _ = QFileDialog.getOpenFileName(self, tr("Abrir projeto"), "", tr("Projeto Rec3D (*.rec3d)"))
+        if path:
+            self.open_project(path)
+
+    def open_recent(self, path):
+        if not Path(path).exists():
+            QMessageBox.warning(self, tr("Abrir projeto"), tr("O arquivo não está mais neste lugar:\n{path}", path=path))
+            preferences.remove_recent(path)
+            self.start_page.refresh()
+        elif self.confirm_discard():
+            self.open_project(path)
+
+    def open_project(self, path):
+        images = self.page_images
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            state = background.run(lambda progress: load_project(
+                path, images.stack_dir, images.backup_dir, images.uncropped_dir),
+                                   self, tr("Abrindo o projeto…"))
+            upgrade_state(state)
+            self.restore_state(state)
+        except Exception as e:
+            QApplication.restoreOverrideCursor()
+            message = str(e) if isinstance(e, ProjectError) else tr("Falha ao abrir o projeto:\n{error}", error=e)
+            QMessageBox.critical(self, tr("Erro"), message)
+            return False
+        QApplication.restoreOverrideCursor()
+        self.saved_signature = self.signature()
+        self.set_project_path(path)
+        self.remember_project()
+        self.show_area(VOLUME if state['page'] == 2 else IMAGES)
+        return True
+
+    def restore_state(self, state):
+        """ Mostra o trabalho guardado em state. As fotos dele já devem estar na pasta de trabalho. """
+        images = self.page_images
+        images.set_state(state['import'], state['depth'])
+        self.page_volume.set_heights(*images.height_step())
+        self.volume_images, self.volume_layers = self.image_files(), images.layers()
+        self.page_volume.set_state(state['volume'], self.volume_layers, state['camera'])
+        self.set_pores_state(state.get('pores'))
+
+    def confirm_discard(self):
+        """ Oferece salvar o trabalho atual. Retorna False se o usuário cancelar. """
+        self.page_images.store_height()
+        current = self.signature()
+        if current is None or current == self.saved_signature:
+            return True
+        answer = QMessageBox.question(
+            self, tr("Trabalho não salvo"), tr("Salvar o projeto antes de continuar?"),
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel, QMessageBox.Save)
+        if answer == QMessageBox.Save:
+            return self.save()
+        return answer == QMessageBox.Discard
+
+    def closeEvent(self, event):
+        # As pastas de trabalho são limpas quando o programa abre de novo
+        if background.is_running():
+            event.ignore()
+        elif self.confirm_discard():
+            event.accept()
+        else:
+            event.ignore()
 
 
 if __name__ == "__main__":
@@ -2197,6 +1418,7 @@ if __name__ == "__main__":
     startup()
 
     app = QApplication(sys.argv)
+    apply_language(i18n.choose(preferences.load()['language'], QLocale.system().name()))
 
     if not os.path.exists(icon_path):
         print(f"ERRO: Ícone não encontrado no caminho: {icon_path}")
@@ -2210,4 +1432,4 @@ if __name__ == "__main__":
     window.setWindowIcon(QIcon(icon_path))
 
     window.show()
-    sys.exit(app.exec_())
+    sys.exit(app.exec())

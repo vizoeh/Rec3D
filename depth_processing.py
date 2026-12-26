@@ -1,26 +1,38 @@
 import csv
+import math
 import numpy as np
-from image_processing import get_dim
+
+def _read_text(filepath):
+    """Texto do arquivo. O Excel em português pode salvar em UTF-8 ou na codificação do Windows."""
+    with open(filepath, 'rb') as f:
+        data = f.read()
+    try:
+        return data.decode('utf-8-sig')
+    except UnicodeDecodeError:
+        return data.decode('cp1252', errors='replace')
 
 def load_csv_data(filepath):
     """ 
     Lê um CSV e retorna um dicionário {filename: value}.
     Ignora erros de formatação e foca em ler linhas com pelo menos 2 colunas.
+
+    Aceita colunas separadas por vírgula, ponto e vírgula ou tabulação. Nos dois últimos
+    casos, o número pode ter vírgula decimal, como o Excel em português salva.
     """
     data = {}
     try:
-        with open(filepath, mode='r', newline='', encoding='utf-8') as f:
-            reader = csv.reader(f)
-            for row in reader:
-                # Precisa ter pelo menos Nome e Valor
-                if len(row) >= 2:
-                    key = row[0].strip()
-                    val_str = row[1].strip()
-                    try:
-                        # Tenta converter para float, se falhar ignora
-                        data[key] = float(val_str)
-                    except ValueError:
-                        continue
+        text = _read_text(filepath)
+        delimiter = next((d for d in ';\t' if d in text), ',')
+        for row in csv.reader(text.splitlines(), delimiter=delimiter):
+            # Precisa ter pelo menos Nome e Valor
+            if len(row) >= 2:
+                try:
+                    # Tenta converter para float, se falhar ignora
+                    value = float(row[1].strip().replace(',', '.'))
+                except ValueError:
+                    continue
+                if math.isfinite(value):
+                    data[row[0].strip()] = value
     except Exception as e:
         print(f"Erro ao ler CSV: {e}")
     return data
@@ -40,137 +52,51 @@ def save_csv_data(filepath, data_list):
         print(f"Erro ao salvar CSV: {e}")
         return False
 
+def thicknesses(positions, strategy, single=1.0):
+    """
+    Espessura de cada camada, na unidade das posições e sem arredondar.
+    single: espessura usada quando só há uma foto.
+    """
+    pos = np.array(positions, dtype=float)
+    n = len(pos)
+    if n < 2:
+        return np.full(n, float(single))
+
+    steps = np.abs(np.diff(pos))
+    if strategy == 'troughNext':
+        return np.append(steps, steps[-1])      # A última repete a anterior
+    if strategy == 'troughPrevious':
+        return np.insert(steps, 0, steps[0])    # A primeira repete a seguinte
+    if strategy == 'centerAvg':
+        return np.concatenate([[steps[0] / 2], np.abs(pos[2:] - pos[:-2]) / 2, [steps[-1] / 2]])
+    raise ValueError(f'Estratégia "{strategy}" desconhecida')
+
+def sampling(values, strategy):
+    """
+    Quantos px internos do volume representam 1 unidade de altura.
+
+    É só a resolução em Z. A altura desenhada e a medida não dependem dela.
+    """
+    total = float(np.sum(thicknesses(values, strategy))) if len(values) else 0.0
+    return min(max(600, 8 * len(values)), 12000) / total if total else 1.0
+
 def calculate(values, strategy, fac=1):
     """
-    Versão 100% vetorizada usando NumPy - até 10x mais rápida.
+    Início e espessura de cada camada em px, sem arredondar: [(início, espessura), ...].
+
+    Uma camada pode ter espessura 0, quando a foto tem a mesma altura da vizinha. Se todas
+    têm a mesma altura (nenhuma foi preenchida, por exemplo), cada camada fica com 1 px.
     """
-    import numpy as np
-    
-    n = len(values)
-    if n == 0: 
+    if len(values) == 0:
         return []
 
-    pos = np.array(values, dtype=float) * float(fac)
-    thickness = np.zeros(n)
+    thickness = thicknesses(np.array(values, dtype=float) * float(fac), strategy, fac)
 
-    if strategy == 'troughNext':
-        # Vetor de diferenças
-        thickness[:-1] = np.abs(np.diff(pos))
-        # Último elemento extrapola
-        thickness[-1] = thickness[-2] if n > 1 else 1.0 * fac
+    if not thickness.any():
+        thickness = np.ones(len(thickness))
+    starts = np.insert(np.cumsum(thickness[:-1]), 0, 0.0)
 
-    elif strategy == 'centerAvg':
-        # Primeira camada
-        if n > 1:
-            thickness[0] = np.abs(pos[1] - pos[0]) / 2
-        else:
-            thickness[0] = 1.0 * fac
-        
-        # Camadas do meio (vetorizado)
-        if n > 2:
-            thickness[1:-1] = np.abs(pos[2:] - pos[:-2]) / 2
-        
-        # Última camada
-        if n > 1:
-            thickness[-1] = np.abs(pos[-1] - pos[-2]) / 2
-
-    elif strategy == 'troughPrevious':
-        # Primeiras diferenças
-        thickness[1:] = np.abs(np.diff(pos))
-        # Primeiro elemento extrapola
-        thickness[0] = thickness[1] if n > 1 else 1.0 * fac
-
-    else:
-        print(f'Estratégia "{strategy}" desconhecida')
-        return []
-
-    # Converte para inteiros e cria tuplas
-    thickness_px = np.maximum(1, np.round(thickness)).astype(int)
-    starts = np.insert(np.cumsum(thickness_px[:-1]), 0, 0)
-    
-    return list(zip(starts, thickness_px))
-
-def generate_report(data, reference_path =None):
-    """
-    Gera um relatório HTML com estatísticas do volume calculado.
-    
-    Args:
-        data (list): Lista de tuplas [(start, size), ...]
-    
-    Returns:
-        str: String formatada em HTML.
-    """
-    if not data:
-        return "<i>Sem dados calculados.</i>"
-
-    width,height = 0,0
-    if reference_path:
-        width, height = get_dim(reference_path)
-
-    # 1. Extração de Estatísticas
-    count = len(data)
-    
-    # Extrai apenas as espessuras (o segundo item da tupla)
-    sizes = [item[1] for item in data]
-    
-    # Altura Total = Onde começa a última + O tamanho da última
-    # (Ou simplesmente a soma de todas as espessuras)
-    total_z = sum(sizes)
-    
-    min_z = min(sizes)
-    max_z = max(sizes)
-    avg_z = sum(sizes) / count
-
-    voxel_str = "N/A"
-    
-    if width > 0 and height > 0:
-        total_voxels = width * height * total_z
-        
-        # Formatação bonita (Bilhões/Milhões)
-        if total_voxels > 1_000_000_000:
-            voxel_str = f"{total_voxels / 1_000_000_000:.2f} Bilhões"
-        elif total_voxels > 1_000_000:
-            voxel_str = f"{total_voxels / 1_000_000:.2f} Milhões"
-        else:
-            voxel_str = f"{total_voxels:,}".replace(",", ".")
-
-    # 2. Formatação HTML
-    # Usamos CSS inline simples para deixar bonito
-    html = f"""
-    <h3 style="color: #2c3e50; margin-bottom: 5px;">Relatório de Geometria</h3>
-    
-    <table width="100%" cellspacing="2">
-        <tr>
-            <td><b>Camadas Processadas:</b></td>
-            <td align="right">{count}</td>
-        </tr>
-        <tr>
-            <td><b>Altura Total (Z):</b></td>
-            <td align="right" style="color: #2980b9;"><b>{total_z} px</b></td>
-        </tr>
-        <tr>
-            <td><b>Total Estimado de Voxels (Z):</b></td>
-            <td align="right" style="color: #2980b9;"><b>{voxel_str} vx</b></td>
-        </tr>
-    </table>
-    
-    <hr style="border: 0; border-top: 1px solid #ccc; margin: 5px 0;">
-    
-    <div style="font-size: 11px; color: #555;">
-        <b>Análise de Espessura:</b><br>
-        • Mínima: <b>{min_z}</b> px<br>
-        • Máxima: <b>{max_z}</b> px<br>
-        • Média:  {avg_z:.2f} px
-    </div>
-    """
-    
-    # 3. Validação Simples (Alerta Visual)
-    if min_z <= 0:
-        html += '<br><b style="color: red;">⚠ ALERTA: Camadas com espessura 0 ou negativa detectadas!</b>'
-    elif max_z > avg_z * 6:
-        html += '<br><b style="color: orange;">⚠ AVISO: Variação brusca de espessura detectada.</b>'
-
-    return html
+    return list(zip(starts.tolist(), thickness.tolist()))
 
 if __name__ == "__main__":
-    print(calculate([12.7, 11.6, 11.5, 11.4, 11.2, 11, 10.8, 10.5, 10, 9.5], 'centerAvg', 10))
+    print(calculate([12.7, 11.6, 11.5, 11.4, 11.2, 11, 10.8, 10.5, 10, 9.5], 'centerAvg', 10))

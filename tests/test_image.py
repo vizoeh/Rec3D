@@ -49,6 +49,43 @@ def test_filtros(stack, run, expected):
         np.testing.assert_array_equal(result, expected(img))
 
 
+def channels(folder):
+    return {cv2.imread(str(f), cv2.IMREAD_UNCHANGED).ndim for f in folder.iterdir()}
+
+
+@pytest.mark.parametrize('run', [
+    lambda d: ip.run_stack_equalization(d, d / '01.png'),
+    ip.apply_inversion,
+    lambda d: ip.apply_blur(d, 3),
+    lambda d: ip.apply_crop(d, 5, 6, 10, 10),
+    lambda d: ip.apply_downsampling(d, 0.5),
+    ip.apply_grayscale,
+])
+def test_nenhuma_operacao_desfaz_a_escala_de_cinza(stack, run):
+    folder, _ = stack
+    ip.apply_grayscale(folder)
+    run(folder)
+    assert channels(folder) == {2}
+
+
+def test_equalizacao_em_cinza_iguala_media_e_contraste(stack):
+    folder, _ = stack
+    ip.apply_grayscale(folder)
+    ip.run_stack_equalization(folder, folder / '01.png')
+    photos = [cv2.imread(str(f), cv2.IMREAD_UNCHANGED).astype(float) for f in sorted(folder.iterdir())]
+    for photo in photos:
+        assert photo.mean() == pytest.approx(photos[1].mean(), abs=1)
+        assert photo.std() == pytest.approx(photos[1].std(), abs=1)
+
+
+def test_equalizacao_de_stack_misto_mantem_os_canais_de_cada_imagem(stack):
+    folder, images = stack
+    cv2.imwrite(str(folder / '00.png'), cv2.cvtColor(images['00.png'], cv2.COLOR_BGR2GRAY))
+    ip.run_stack_equalization(folder, folder / '01.png')
+    assert cv2.imread(str(folder / '00.png'), cv2.IMREAD_UNCHANGED).ndim == 2
+    assert cv2.imread(str(folder / '02.png'), cv2.IMREAD_UNCHANGED).ndim == 3
+
+
 def test_recorte_fora_da_imagem_nao_altera_nada(stack):
     folder, images = stack
     assert ip.apply_crop(folder, 500, 500, 10, 10) == 0

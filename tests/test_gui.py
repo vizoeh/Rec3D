@@ -9,7 +9,9 @@ if sys.platform.startswith('linux') and not os.environ.get('DISPLAY'):
     pytest.skip('sem tela disponível', allow_module_level=True)
 
 import vtk
-from PyQt5.QtWidgets import QApplication
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
 
 import main
 
@@ -31,6 +33,10 @@ def widget(app):
     yield w
     w.plotter.close()
     w.close()
+    CLOSED.append(w)    # O VTK pode travar quando o Python apaga uma janela 3D já fechada
+
+
+CLOSED = []
 
 
 def load(widget, volume):
@@ -133,15 +139,204 @@ def test_slider_no_modo_voxel_nao_mostra_planos(widget):
 def test_interpolacao_atualiza_a_tela(widget):
     load(widget, position_volume())
     widget.update_volume_view()
-    before = dict(widget.actors)
-    widget.interpolCheck.setChecked(True)
+    before = widget.faces['Left'].key
+    widget.interpolCombo.setCurrentIndex(1)
     assert widget.manager.interpolation_mode == 'adaptive'
-    assert widget.actors['Left'] is not before['Left']
+    assert widget.faces['Left'].key != before
 
 
 def test_medicao_usa_a_escala(widget):
     """171 px na escala da foto do Maraging (100 µm / 171 px) medem 100 µm."""
     widget.scale_x_spin.setValue(100 / 171)
     widget.unit_x_combo.setCurrentText('μm')
-    result = widget.scale_manager.format_distance(171, 0, 0)
-    assert float(result['x'].split()[0]) == pytest.approx(100, abs=0.1)
+    value, unit = widget.scale_manager.measure(171, 0, 0)['x']
+    assert value == pytest.approx(100, abs=0.1) and unit == 'μm'
+
+
+def pick(widget, *points):
+    """Clica em pontos dados em px internos do volume, onde eles estão desenhados."""
+    widget.start_measurement()
+    for x, y, z in points:
+        widget.measurement_tool.on_point_picked((x, y, z * widget.scale_manager.z_factor()))
+    return widget.measurement_tool.result()
+
+
+def test_exagero_muda_o_desenho_e_nao_a_medida(widget):
+    load(widget, position_volume())
+    widget.set_pixel_size(0.5, 'μm')
+    widget.set_heights(0.02, 'mm')                                # 100 px internos = 2 mm = 4000 px da foto
+    widget.set_exaggeration(1)
+    widget.update_volume_view()
+    assert widget.actors['Left'].GetBounds()[4:] == pytest.approx((0, 4000))
+    before = pick(widget, (0, 0, 0), (60, 80, 100))
+    assert before['total'] == (pytest.approx(np.hypot(50, 2000)), 'μm')
+    assert before['z'] == (pytest.approx(2), 'mm')
+
+    widget.exaggerationSpin.setValue(0.1)
+    assert widget.actors['Left'].GetBounds()[4:] == pytest.approx((0, 400))
+    assert widget.measurement_tool.result()['total'] == before['total']   # A linha antiga acompanha
+    line = widget.plotter.actors['measure_line']
+    assert line.GetBounds()[4:] == pytest.approx((0, 400))
+    again = pick(widget, (0, 0, 0), (60, 80, 100))
+    assert again['total'][0] == pytest.approx(before['total'][0])
+
+    widget.update_range((0, 50), 'x')                             # Redesenhar mantém o exagero
+    assert widget.actors['Left'].GetBounds()[4:] == pytest.approx((0, 400))
+    dx, dy, sizes, unit = widget.real_geometry()
+    assert (dx, dy, unit) == (0.5, 0.5, 'μm') and sizes == pytest.approx([200] * LAYERS)
+
+
+def test_exagero_automatico():
+    scale = main.ScaleManager()
+    scale.set_scale('x', 0.5, 'μm')
+    scale.height_unit = 'μm'
+    assert scale.auto_exaggeration(100, 100) == 1                 # Já dá para ver: proporção real
+    assert scale.auto_exaggeration(1, 1000) == 100                # 2 px em 1000
+    scale.height_unit = ''
+    assert scale.measure(3, 4, 5)['total'] is None and scale.real_sizes([1]) is None
+
+
+def test_medir_de_novo_e_limpar_desligam_a_medicao(widget):
+    load(widget, position_volume())
+    widget.update_volume_view()
+    widget.btn_measure.click()
+    widget.btn_measure.click()                                    # Clicar de novo em Medir desiste
+    assert not widget.measurement_tool.measuring and not widget.btn_measure.isChecked()
+    widget.btn_measure.click()
+    widget.btn_clear_measure.click()
+    assert not widget.measurement_tool.measuring
+    pick(widget, (0, 0, 0), (10, 0, 0))
+    widget.btn_clear_measure.click()
+    assert 'measure_line' not in widget.plotter.actors and widget.measureValues.isHidden()
+
+
+def click(widget, position, button=Qt.LeftButton, drag=(0, 0)):
+    """Clique de verdade na vista 3D, em px de tela; com drag, aperta num ponto e solta em outro."""
+    QTest.mousePress(widget.plotter, button, pos=position)
+    QTest.mouseRelease(widget.plotter, button, pos=position + QPoint(*drag))
+
+
+@pytest.mark.parametrize('button', [Qt.LeftButton, Qt.RightButton])
+def test_medir_com_cliques_na_tela(widget, button):
+    load(widget, position_volume())
+    widget.set_exaggeration(3)
+    widget.update_volume_view()
+    widget.plotter.camera_position = [(80, 60, 2000), (80, 60, 0), (0, 1, 0)]     # De frente para a face de cima
+    widget.plotter.render()
+    centre = QPoint(widget.plotter.width() // 2, widget.plotter.height() // 2)
+    click(widget, centre, button)
+    assert not widget.measurement_tool.points                     # Sem apertar Medir, clicar não marca nada
+
+    widget.btn_measure.click()
+    assert widget.btn_measure.isChecked()
+    click(widget, centre, button, drag=(40, 0))                   # Girar ou aproximar também não
+    assert not widget.measurement_tool.points
+    widget.plotter.camera_position = [(80, 60, 2000), (80, 60, 0), (0, 1, 0)]
+    widget.plotter.render()
+    click(widget, QPoint(3, 3), button)                           # Fora do volume
+    assert not widget.measurement_tool.points and widget.measurement_tool.missed
+    click(widget, centre, button)
+    assert widget.measurement_tool.points[0] == pytest.approx((80, 60, DEPTH), abs=2)
+    click(widget, centre + QPoint(30, 0), button)
+    result = widget.measurement_tool.result()
+    assert result['x'][0] > 5 and result['y'][0] < 2
+    assert not widget.btn_measure.isChecked() and not widget.measureValues.isHidden()
+
+
+def test_histograma_bate_com_a_porcentagem_dos_voxels(widget):
+    volume = np.random.default_rng(1).integers(0, 256, (LAYERS, HEIGHT, WIDTH)).astype(np.uint8)
+    load(widget, volume)
+    widget.manager.set_layer_data([(0, 5), (5, 50), (55, 1)] + [(56 + i, 1) for i in range(7)])
+    widget.cut_ranges.update({'x': (10, 60), 'z': (5, 80)})
+    widget.btn_voxel_mode.setEnabled(True)
+    widget.btn_voxel_mode.click()
+    widget.update_histogram()
+    assert widget.histogram.fraction() == pytest.approx(widget._generate_voxel_mesh()[1]['solid'])
+    actor = widget.voxel_actor
+    widget.histogram.moved.emit(200)                              # Durante o arraste, só os números
+    assert widget.threshold_spin.value() == 200 and widget.voxel_actor is actor
+    widget.histogram.released.emit()
+    assert widget.voxel_threshold == 200 and widget.voxel_actor is not actor
+
+
+def test_so_os_controles_do_modo_em_uso(widget):
+    load(widget, np.full((LAYERS, HEIGHT, WIDTH), 200, np.uint8))
+    assert widget.voxel_box.isHidden() and not widget.faces_box.isHidden()
+    widget.btn_voxel_mode.setEnabled(True)
+    widget.btn_voxel_mode.click()
+    assert widget.faces_box.isHidden() and not widget.voxel_box.isHidden()
+    widget.sliders['x'].setValue((0, 50))
+    widget.wholeButton.click()
+    assert widget.cut_ranges['x'] == (0, 100) and not widget.wholeButton.isEnabled()
+    assert np.allclose(widget.voxel_actor.GetBounds()[:2], (0, 160))
+
+
+def test_medicao_aparece_logo_depois_do_clique(widget):
+    """O último desenho do segundo clique já tem a reta por cima do volume, sem precisar girar."""
+    offsets = []
+
+    def rendered(*_):
+        line = widget.plotter.actors.get('measure_line')
+        if line:
+            factor, units = vtk.reference(0.0), vtk.reference(0.0)
+            line.mapper.GetRelativeCoincidentTopologyLineOffsetParameters(factor, units)
+            offsets.append(float(units))
+
+    load(widget, position_volume())
+    widget.update_volume_view()
+    widget.plotter.render_window.AddObserver('EndEvent', rendered)
+    pick(widget, (150, 10, 100), (20, 100, 0))
+    assert offsets and offsets[-1] < 0
+
+
+def big_volume():
+    """Grande o bastante para a malha ser calculada em segundo plano."""
+    volume = np.zeros((LAYERS, 700, 900), np.uint8)
+    volume[2:8, 100:600, 200:700] = 200
+    return volume
+
+
+def test_malha_grande_mostra_previa_e_depois_a_completa(widget, app):
+    load(widget, big_volume())
+    widget.voxel_resolution = 1
+    widget.resolution_spin.setValue(1)
+    widget.btn_voxel_mode.setEnabled(True)
+    widget.btn_voxel_mode.click()
+    assert widget.voxel_builder.is_busy() and widget.voxel_actor is not None
+    for end in (80, 70, 60, 50):                    # Só o último corte é calculado por inteiro
+        widget.update_range((0, end), 'x')
+    delivered = []
+    widget.voxel_builder.ready.connect(lambda mesh, stats: delivered.append(stats))
+    widget.voxel_builder.wait(app.processEvents)
+    assert len(delivered) == 1 and delivered[0]['resolution'] == 1
+    assert np.allclose(widget.voxel_actor.GetBounds(), (450, 700, 100, 600, 20, 80))
+    assert delivered[0]['solid'] == pytest.approx(6 * 500 * 250 / (LAYERS * 700 * 450))
+
+
+def test_desligar_os_voxels_descarta_a_malha_pendente(widget, app):
+    load(widget, big_volume())
+    widget.resolution_spin.setValue(1)
+    widget.btn_voxel_mode.setEnabled(True)
+    widget.btn_voxel_mode.click()
+    widget.btn_planes_mode.click()
+    assert not widget.voxel_builder.is_busy()
+    for _ in range(50):
+        app.processEvents()
+    assert widget.voxel_actor is None and len(widget.actors) == 6
+
+
+def test_corte_anda_de_1_em_1_px(widget):
+    load(widget, position_volume())
+    widget.fit_sliders()
+    for step in (1, 57, WIDTH - 1):
+        widget.sliders['x'].setValue((step, WIDTH))
+        assert widget.get_cut_box()[2] == (step, WIDTH)
+
+
+def test_textura_so_muda_quando_precisa(widget):
+    load(widget, position_volume())
+    widget.update_volume_view()
+    textures = {name: face._pixels for name, face in widget.faces.items()}
+    widget.update_range((10, 100), 'x')
+    changed = {name for name, face in widget.faces.items() if face._pixels is not textures[name]}
+    assert changed == {'Left'}
