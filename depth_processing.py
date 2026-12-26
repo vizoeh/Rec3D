@@ -37,15 +37,15 @@ def load_csv_data(filepath):
         print(f"Erro ao ler CSV: {e}")
     return data
 
-def save_csv_data(filepath, data_list):
+def save_csv_data(filepath, data_list, header=("Arquivo", "Valor")):
     """ 
     Salva uma lista de tuplas [(filename, value), ...] em um arquivo CSV.
+    Colunas além das duas primeiras são ignoradas por load_csv_data.
     """
     try:
         with open(filepath, mode='w', newline='', encoding='utf-8') as f:
             writer = csv.writer(f)
-            # Opcional: Escrever cabeçalho
-            writer.writerow(["Arquivo", "Valor"]) 
+            writer.writerow(header)
             writer.writerows(data_list)
         return True
     except Exception as e:

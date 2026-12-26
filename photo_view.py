@@ -58,6 +58,7 @@ class PhotoView(QGraphicsView):
         self._recent = OrderedDict()    # Últimas fotos lidas: a anterior já esteve na tela
         self.tool = SELECT
         self.lines = []         # [(ponto, ponto, texto)] já medidas
+        self.named_lines = []   # O mesmo, com o texto na ponta: as duas diagonais se cruzam no meio
         self.format_line = lambda a, b: ''
         self.bar = []           # Até duas pontas da barra de escala
         self.crop = None        # QRectF
@@ -183,8 +184,8 @@ class PhotoView(QGraphicsView):
         self.viewport().setCursor(Qt.OpenHandCursor if tool == SELECT else Qt.CrossCursor)
         self.viewport().update()
 
-    def set_lines(self, lines):
-        self.lines = lines
+    def set_lines(self, lines, named=()):
+        self.lines, self.named_lines = lines, list(named)
         self.viewport().update()
 
     def set_bar(self, points):
@@ -372,6 +373,8 @@ class PhotoView(QGraphicsView):
             self._draw_crop(painter)
         for a, b, text in self.lines:
             self._draw_line(painter, a, b, text)
+        for a, b, text in self.named_lines:
+            self._draw_line(painter, a, b, text, at_end=True)
         if self._draft:
             self._draw_line(painter, *self._draft, self.format_line(*self._draft))
         self._draw_bar(painter)
@@ -383,7 +386,7 @@ class PhotoView(QGraphicsView):
             pen.setCapStyle(Qt.RoundCap)
             yield pen
 
-    def _draw_line(self, painter, a, b, text):
+    def _draw_line(self, painter, a, b, text, at_end=False):
         a, b = QPointF(self.mapFromScene(a)), QPointF(self.mapFromScene(b))
         for pen in self._strokes():
             painter.setPen(pen)
@@ -392,9 +395,9 @@ class PhotoView(QGraphicsView):
         font.setPixelSize(theme.px(14))
         font.setBold(True)
         font.setLetterSpacing(QFont.AbsoluteSpacing, theme.px(1))    # O contorno não encosta na letra vizinha
-        middle = (a + b) / 2
+        anchor = b if at_end else (a + b) / 2
         path = QPainterPath()
-        path.addText(middle + QPointF(theme.px(9), -theme.px(9)), font, text)
+        path.addText(anchor + QPointF(theme.px(9), -theme.px(9)), font, text)
         painter.strokePath(path, QPen(QColor(theme.MARK_OUTLINE), theme.px(4), Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
         painter.fillPath(path, QColor(theme.MARK))
 

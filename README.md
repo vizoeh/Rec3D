@@ -22,4 +22,6 @@ The depth function **relative** to the top-most number, associated with image 00
 
 [Correções e desempenho](docs/melhorias-2026-12.md)
 
+[Medidas por foto e fórmulas de altura](docs/medidas-por-foto.md)
+
 [Idiomas](docs/idiomas.md)

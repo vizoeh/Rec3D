@@ -46,6 +46,12 @@ from vtkmodules.vtkRenderingCore import vtkCellPicker
 
 SLIDER_STEPS = 1000     # Passos do corte em Z, e em X e Y até um volume ser aberto
 
+
+def photo_pixel(x, unit_x, y, unit_y):
+    """ (largura, altura, unidade) do px das fotos. Sem escala, ou com unidades diferentes, conta em px. """
+    return (x, y, unit_x) if unit_x == unit_y != "px" else (1.0, 1.0, "px")
+
+
 def with_unit(value, unit):
     return f"{significant(value)} {unit}".rstrip()
 
@@ -1230,8 +1236,7 @@ class MainWindow(QMainWindow):
     def on_scale_changed(self):
         """ O volume guarda a escala; a área Imagens usa a de X e Y para medir. """
         scale = self.page_volume.scale_manager
-        same_unit = scale.unit_x == scale.unit_y
-        pixel = (scale.scale_x, scale.scale_y, scale.unit_x) if same_unit and scale.unit_x != "px" else (1.0, 1.0, "px")
+        pixel = photo_pixel(scale.scale_x, scale.unit_x, scale.scale_y, scale.unit_y)
         self.page_images.set_pixel(*pixel)
         self.scaleLabel.setText(tr("Sem escala") if pixel[2] == "px" else f"{significant(pixel[0])} {pixel[2]}/px")
 
@@ -1422,6 +1427,9 @@ class MainWindow(QMainWindow):
         """ Mostra o trabalho guardado em state. As fotos dele já devem estar na pasta de trabalho. """
         images = self.page_images
         images.set_state(state['import'], state['depth'])
+        # As alturas calculadas a partir de medidas na foto dependem da escala
+        scale = state['volume']['scale']
+        images.set_pixel(*photo_pixel(*scale['x'], *scale['y']))
         self.page_volume.set_heights(*images.height_step())
         self.volume_images, self.volume_layers = self.image_files(), images.layers()
         self.page_volume.set_state(state['volume'], self.volume_layers, state['camera'])

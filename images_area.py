@@ -11,13 +11,14 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog, Q
                                QScrollArea, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 import background
-import i18n
 import photos
 import theme
 import workspace
 from alignment import AlignmentCancelled, apply_alignment, compute_alignment, list_images, read_gray8
 from depth_processing import calculate, load_csv_data, sampling, save_csv_data, thicknesses
 from dialogs import UNITS, AlignmentDialog, GifExportDialog, ScaleDialog
+from formatting import number, parse_height, significant
+from formula_heights import FormulaHeightsMixin
 from i18n import mark, tr
 from image_processing import (apply_blur, apply_downsampling, apply_grayscale, apply_inversion, cut_photos,
                               describe_stack, is_grayscale, is_readable, run_stack_equalization)
@@ -27,30 +28,6 @@ from scale import METERS
 from scale_bar import find_scale_bar
 
 NEEDS_REVIEW = ("Conferir", "Não encaixou")
-
-
-def number(value, digits=3):
-    """Número no separador do idioma e sem zeros sobrando: 0.5850 vira 0,585 em português."""
-    text = f"{value:.{digits}f}"
-    if '.' in text:
-        text = text.rstrip('0').rstrip('.')
-    return ('0' if text == '-0' else text).replace('.', i18n.decimal())
-
-
-def significant(value):
-    """Como number(), com cerca de 4 algarismos significativos para qualquer ordem de grandeza."""
-    return number(value, max(0, 3 - int(np.floor(np.log10(abs(value))))) if value else 0)
-
-
-def parse_height(text):
-    """Valor digitado, com vírgula ou ponto. None se vazio; ValueError se não for número."""
-    text = text.strip().replace(',', '.')
-    if not text:
-        return None
-    value = float(text)
-    if not np.isfinite(value):
-        raise ValueError(text)
-    return value
 
 
 def height_warnings(values):
@@ -103,7 +80,7 @@ def translation(x, y):
     return np.array([[1, 0, x], [0, 1, y], [0, 0, 1]], float)
 
 
-class ImagesArea(PanelMixin, QWidget):
+class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
     folder_opened = Signal(str)
     images_changed = Signal()               # As fotos ou a quantidade delas mudaram
     heights_changed = Signal()
@@ -147,6 +124,7 @@ class ImagesArea(PanelMixin, QWidget):
         self.backup_alignment = {}
 
         self.pixel = (1.0, 1.0, "px")
+        self.init_formulas()
 
         self.setup_ui()
         self.imageList.itemDoubleClicked.connect(lambda _: self.show_image_tab())
@@ -369,6 +347,7 @@ class ImagesArea(PanelMixin, QWidget):
         section.addWidget(self.scaleButton)
 
         section = self._section(column, tr("Alturas"))
+        self.build_formula_choice(section)
         self.uniformSpinbox = QDoubleSpinBox()
         self.uniformSpinbox.setDecimals(3)
         self.uniformSpinbox.setRange(0.001, 100000)
@@ -409,6 +388,7 @@ class ImagesArea(PanelMixin, QWidget):
         self.removedValue = self._value(section, tr("Diferença da anterior"))
         self.thicknessValue = self._value(section, tr("Espessura no volume"))
         self.heightNote = self._note(section, 'warning')
+        self.build_values_section(column)
 
         section = self._section(column, tr("Medidas nesta foto"))
         self.measureList = QVBoxLayout()
@@ -576,7 +556,7 @@ class ImagesArea(PanelMixin, QWidget):
         # A mesma pasta de novo (com fotos a mais, por exemplo) não perde o que já foi preenchido
         if self.selected_dir is None or Path(self.selected_dir) != folder:
             self.heightEdit.setProperty('name', None)   # O texto no campo é do trabalho anterior
-            self.heights, self.measurements = {}, {}
+            self.heights, self.measurements, self.photo_values = {}, {}, {}
             self.set_order([])
             self.imageList.setCurrentRow(0)
         self.selected_dir = str(folder)
@@ -838,6 +818,7 @@ class ImagesArea(PanelMixin, QWidget):
     # Ferramentas sobre a foto
 
     def set_tool(self, tool):
+        self.stop_measuring_values()
         self.tool_buttons[tool].setChecked(True)
         self.view.set_tool(tool)
         if self.crop:       # O recorte é ajustado sobre a foto inteira
@@ -863,6 +844,7 @@ class ImagesArea(PanelMixin, QWidget):
         if self.view.tool == SCALE:
             self.find_bar()
         self.update_image_page()
+        self.continue_measuring_values()
 
     def on_whole_photo(self):
         """A foto inteira está na tela, para ajustar o recorte."""
@@ -907,10 +889,13 @@ class ImagesArea(PanelMixin, QWidget):
 
     def set_pixel(self, x, y, unit):
         """Tamanho atual do pixel, que vem da escala do volume. unit "px" quer dizer sem escala."""
+        changed = (x, y, unit) != self.pixel
         self.pixel = (x, y, unit)
         self.scaleValue.setText(tr("não definido") if unit == "px" else f"{significant(x)} {unit}" if x == y
                                 else f"{significant(x)} × {significant(y)} {unit}")
         self.show_measurements()
+        if changed and self.formula:    # As medidas feitas na foto mudaram de tamanho
+            self.on_heights_changed()
 
     def find_bar(self):
         """Procura a barra de escala na foto mostrada."""
@@ -1008,11 +993,17 @@ class ImagesArea(PanelMixin, QWidget):
         sx, sy, unit = self.pixel
         return f"{significant(np.hypot((b.x() - a.x()) * sx, (b.y() - a.y()) * sy))} {unit}"
 
-    def add_measurement(self, a, b):
-        name = self.current_name()
-        inverse = np.linalg.inv(self.frame(name))
+    def original_line(self, a, b):
+        """[x0, y0, x1, y1] em px da foto original."""
+        inverse = np.linalg.inv(self.frame(self.current_name()))
         ends = [(inverse @ (p.x(), p.y(), 1))[:2] for p in (a, b)]
-        self.measurements.setdefault(name, []).append([float(v) for end in ends for v in end])
+        return [float(v) for end in ends for v in end]
+
+    def add_measurement(self, a, b):
+        if self.target:
+            self.store_measured_value(self.original_line(a, b))
+            return
+        self.measurements.setdefault(self.current_name(), []).append(self.original_line(a, b))
         self.show_measurements()
 
     def remove_measurement(self, index):
@@ -1023,12 +1014,16 @@ class ImagesArea(PanelMixin, QWidget):
         self.show_measurements()
 
     def current_lines(self):
+        return self.lines_on_photo(self.measurements.get(self.current_name(), []))
+
+    def lines_on_photo(self, lines):
+        """Linhas em px da foto original, como pares de QPointF na foto mostrada."""
         name = self.current_name()
         frame = self.frame(name)
         if self.on_whole_photo():
             frame = translation(*self.crop[:2]) @ frame
         return [tuple(QPointF(*(frame @ (x, y, 1))[:2]) for x, y in ((x0, y0), (x1, y1)))
-                for x0, y0, x1, y1 in self.measurements.get(name, [])]
+                for x0, y0, x1, y1 in lines]
 
     def show_measurements(self):
         while self.measureList.count():
@@ -1048,11 +1043,13 @@ class ImagesArea(PanelMixin, QWidget):
         self.measureNote.setVisible(not lines)
         # Com mais de uma, o número liga cada linha da foto à da lista
         self.view.set_lines([(a, b, f"{i + 1}: {text}" if len(lines) > 1 else text)
-                             for i, (a, b, text) in enumerate(lines)])
+                             for i, (a, b, text) in enumerate(lines)], self.value_lines())
 
     # Alturas
 
     def height_values(self):
+        if self.formula:
+            return self.formula_height_values()
         return [parse_height(self.heights.get(name, "")) for name in self.names()]
 
     def layers(self):
@@ -1070,10 +1067,19 @@ class ImagesArea(PanelMixin, QWidget):
         return 1 / self.sampling(), self.unitCombo.currentData() if known else ""
 
     def with_unit(self, value):
-        return f"{number(value, 6)} {self.unitCombo.currentData()}".rstrip()
+        text = significant(value) if self.formula else number(value, 6)     # Só o digitado é exato
+        return f"{text} {self.unitCombo.currentData()}".rstrip()
+
+    def height_texts(self):
+        """Altura de cada foto como aparece na tela."""
+        if self.formula:
+            return ["" if value is None else significant(value) for value in self.height_values()]
+        return [self.heights.get(name, "") for name in self.names()]
 
     def store_height(self):
         """Grava o que está no campo. O campo pertence à foto em heightEdit.name."""
+        if self.formula:
+            return self.store_values()
         name = self.heightEdit.property('name')
         text = self.heightEdit.text().strip()
         if not name or text == self.heights.get(name, ""):
@@ -1095,6 +1101,7 @@ class ImagesArea(PanelMixin, QWidget):
 
     def fill_uniform(self):
         step = self.uniformSpinbox.value()
+        self.set_formula(None)
         self.heights.update({name: number(i * step, 6) for i, name in enumerate(self.names())})
         self.on_heights_changed()
 
@@ -1113,6 +1120,7 @@ class ImagesArea(PanelMixin, QWidget):
                                 tr("Nenhuma linha do arquivo tem o nome de uma destas imagens.\n"
                                 "A primeira coluna deve ser o nome da imagem, e a segunda, a altura."))
             return
+        self.set_formula(None)
         self.heights.update(found)
         self.on_heights_changed()
         self.message.emit(tr("{n} de {total} alturas importadas", n=len(found), total=len(self.names())))
@@ -1122,7 +1130,7 @@ class ImagesArea(PanelMixin, QWidget):
         if not path:
             return
         rows = [(name, value) for name, value in zip(self.names(), self.height_values()) if value is not None]
-        if save_csv_data(path, rows):
+        if save_csv_data(path, *self.with_formula_columns(rows)):
             self.message.emit(tr("{n} alturas exportadas", n=len(rows)))
         else:
             QMessageBox.critical(self, tr("Erro"), tr("Falha ao gravar o arquivo. Verifique permissões."))
@@ -1136,21 +1144,25 @@ class ImagesArea(PanelMixin, QWidget):
         names, values = self.names(), self.height_values()
         strategy = self.combo_strategy.currentData()
         filled = [v for v in values if v is not None]
-        warnings = height_warnings(values)
+        warnings = self.add_formula_warnings(height_warnings(values), values)
         for i, name in enumerate(names):
             status = self.alignment.get(name, {}).get('status')
             if status in NEEDS_REVIEW:
                 text = tr("Alinhamento: não encaixou") if status == 'Não encaixou' else tr("Alinhamento: confira o encaixe")
                 warnings[i] = f"{warnings[i]}\n{text}" if warnings[i] else text
         sizes = [float(s) for s in thicknesses(fill_missing(values), strategy)] if filled else [1.0] * len(names)
-        self.layer_panel.set_details([self.heights.get(n, "") for n in names], warnings, sizes)
+        self.layer_panel.set_details(self.height_texts(), warnings, sizes)
 
         picture = self.assets_dir / f"strategy_{strategy}.png"
         self.combo_strategy.setToolTip(
             tr("Como a altura digitada se relaciona com a fatia.") +
             (f'<br><img src="{picture.as_posix()}" width="{theme.px(280)}">' if picture.exists() else ""))
+        self.update_formula_choice()
         if not names:
             self.heightsLabel.setText("")
+        elif not filled and self.formula:
+            self.heightsLabel.setText(tr("Digite ou meça {names} em cada foto, na aba Imagem.",
+                                         names=", ".join(self.formula.variables)))
         elif not filled:
             self.heightsLabel.setText(tr("Digite a altura de cada foto na aba Imagem, preencha com um passo igual "
                                       "ou importe um CSV pelo menu Arquivo."))
@@ -1178,6 +1190,7 @@ class ImagesArea(PanelMixin, QWidget):
     def update_image_page(self):
         name = self.current_name()
         self.heightEdit.setProperty('name', name)
+        self.update_values_section()
         if name is None:
             self.imageTab.setText(tr("Imagem"))
             self.heightEdit.clear()
@@ -1194,8 +1207,9 @@ class ImagesArea(PanelMixin, QWidget):
         self.equalizationButton.setText(tr("Equalizar pela imagem {name}", name=short))
 
         values = self.height_values()
-        if self.heightEdit.text() != self.heights.get(name, ""):
-            self.heightEdit.setText(self.heights.get(name, ""))
+        text = self.height_texts()[row]
+        if self.heightEdit.text() != text:
+            self.heightEdit.setText(text)
         if row == 0 or values[row] is None or values[row - 1] is None:
             self.removedValue.setText("–")
         else:
@@ -1203,7 +1217,7 @@ class ImagesArea(PanelMixin, QWidget):
         filled = any(v is not None for v in values)
         self.thicknessValue.setText(self.with_unit(
             thicknesses(fill_missing(values), self.combo_strategy.currentData())[row]) if filled else "–")
-        warning = height_warnings(values)[row]
+        warning = self.add_formula_warnings(height_warnings(values), values)[row]
         self.heightNote.setText(warning or "")
         self.heightNote.setVisible(bool(warning))
 
@@ -1253,6 +1267,7 @@ class ImagesArea(PanelMixin, QWidget):
             'direction': 'inc',     # Não muda o cálculo; mantido para versões anteriores do programa
             'strategy': self.combo_strategy.currentData(),
             'height_unit': self.unitCombo.currentData(),
+            'formula': self.get_formula_state(),
             'layers': [list(layer) for layer in self.layers()],
         }
 
@@ -1286,5 +1301,6 @@ class ImagesArea(PanelMixin, QWidget):
         # Eles também omitiam as alturas "0.0", que era o valor inicial da tabela
         missing = "0" if depth['values'] and 'measurements' not in state else ""
         self.heights = {file.name: depth['values'].get(file.name, missing) for file in self.files()}
+        self.set_formula_state(depth.get('formula'))
         self.imageList.setCurrentRow(0)
         self.refresh_display()

@@ -19,6 +19,8 @@ import preferences
 from dialogs import AlignmentDialog, ScaleDialog
 from alignment import compute_alignment
 from export_dialog import ExportDialog
+from formula_dialog import FormulaDialog
+from height_formulas import VICKERS
 from language_menu import apply_language
 from test_window import CLOSED, app, open_folder, source, type_heights, window  # noqa: F401 (fixtures)
 
@@ -99,6 +101,9 @@ def test_nenhum_texto_da_tela_fica_sem_tr(window, source, tmp_path, switch):  # 
     assert not outside_tr(w, known)
     type_heights(w.page_images, '0', '5', '3')
     w.page_images.view.set_bar([])
+    w.page_images.set_formula(VICKERS)
+    assert not outside_tr(w, known + ['Vickers'])
+    w.page_images.set_formula(None)
     w.show_area(main.VOLUME)
     assert not outside_tr(w, known)
     w.page_images.run_grayscale()
@@ -110,7 +115,7 @@ def test_nenhum_texto_da_tela_fica_sem_tr(window, source, tmp_path, switch):  # 
 
     stack = w.page_images.stack_dir
     for dialog in (ScaleDialog(stack), AlignmentDialog(compute_alignment(stack)),
-                   ExportDialog(w.page_volume, w.page_images, w)):
+                   ExportDialog(w.page_volume, w.page_images, w), FormulaDialog([], None, 'μm', w)):
         assert not outside_tr(dialog, known)
         dialog.done(QDialog.Rejected)
 
@@ -182,6 +187,8 @@ def test_textos_cabem_nos_paineis(code, window, source, switch):  # noqa: F811
     w = window if code == 'pt' else switch(code)
     open_folder(w, source)
     w.page_images.run_grayscale()
+    w.page_images.set_formula(VICKERS)
+    w.page_images.switch_reference(True)
     w.open_pores()
     for area in w.findChildren(QScrollArea):
         if area.maximumWidth() < 1000 or area.parent() is w.page_images.pages:
