@@ -15,7 +15,7 @@ Versão de comparação: a de `docs/alinhamento-escala-projeto.md`, com as três
 - O Volume se atualiza ao ser aberto e só recarrega o que mudou. Não há mais botão **Salvar** nas alturas.
 
 ### Foto grande
-A roda do mouse dá zoom e o arraste move a foto. Com outra ferramenta ativa, mova com o botão direito ou o do meio. O zoom continua ao trocar de foto, para comparar a mesma região.
+A roda do mouse troca de foto, Ctrl + roda dá zoom e o arraste move a foto. Com outra ferramenta ativa, mova com o botão direito ou o do meio. O zoom continua ao trocar de foto, para comparar a mesma região.
 
 - **Medir:** arraste sobre a foto. Cada foto tem a sua lista de medidas, que é salva no projeto. A medida continua presa ao mesmo ponto da amostra depois de recortar, alinhar ou reduzir.
 - **Escala:** localiza a barra e marca as pontas. Clique nas duas pontas para marcar de novo.
@@ -188,7 +188,7 @@ Em **Escala**, e na janela **Outra foto…**, a barra marcada tem uma alça em c
 
 - Arraste uma **ponta** para mover só ela, ou a **linha** para mover a barra inteira sem mudar o comprimento.
 - Perto da horizontal, a ponta encaixa na altura da outra.
-- Aproxime com a roda do mouse para acertar o px. Clicar longe da barra ainda marca as duas pontas de novo.
+- Aproxime com Ctrl + roda do mouse para acertar o px. Clicar longe da barra ainda marca as duas pontas de novo.
 
 **Erro corrigido:** com a etiqueta quase encostada na borda escura da foto, a barra localizada sozinha ia até a borda. Nas fotos 04, 05 e 06 do Maraging, bateria 4, ela dava 177 a 178 px; agora dá 172 a 173, como nas outras. Uma escala lida dessas fotos antes da correção deixou o pixel cerca de 3% menor que o real: vale ler de novo.
 
@@ -197,3 +197,67 @@ Em **Escala**, e na janela **Outra foto…**, a barra marcada tem uma alça em c
 | Localizar a barra, por foto de 2048 x 1536 px | 11 ms | 10 ms |
 
 Limitação: testado no Linux. Falta testar no Windows.
+
+# Seis ajustes de uso (26 de dezembro de 2026)
+
+## Medir no volume, com os dois pontos no mesmo plano
+
+Sem o tamanho do pixel ou a unidade das alturas, X, Y e Z não podem ser somados, e a reta mostrava só a distância em Z: 0 para dois pontos na mesma foto. Agora:
+
+- No mesmo plano, a reta e **Distância** mostram o valor em X e Y, em px ou na unidade da escala.
+- Em planos diferentes e sem as unidades, a reta diz "no plano XY" e o painel separa **No plano XY** de **Em Z**.
+- Com as unidades definidas, nada muda: a distância é a soma dos três eixos.
+
+## Cursor de mão
+
+Botões, listas, caixas, controles deslizantes e menus mostram a mão. Um botão desativado mostra a seta. O histograma, a foto e as ferramentas continuam com os cursores deles. Está em `pointer.py`; `PanelMixin._button` já aplica, e uma janela nova é tratada quando recebe o foco.
+
+## Menu Preferências
+
+Fica ao lado de Arquivo e reúne **Modo escuro** e **Idioma / Language**. Os dois botões da direita saíram.
+
+## Roda do mouse na área Imagens
+
+A roda sobre a foto troca de foto. O zoom passou para **Ctrl + roda**. Com uma ponta da medida já marcada, a roda não troca, para a medida não se perder (Esc desiste dela). Nas janelas com uma foto só, como Outra foto…, a roda continua no zoom, e no volume 3D também.
+
+## Inverter os voxels
+
+**Inverter: ver os poros**, no modo Voxels, mostra o que é mais escuro que o limiar. As fotos não mudam: o cálculo usa uma cópia do volume com os tons invertidos (255 - tom) e o limiar equivalente (256 - limiar), então o resultado é exatamente `tom < limiar`. A ferramenta Medir e a exportação da malha seguem o que está na tela, e a escolha é salva no projeto. "Acima" e "Abaixo do limiar" não trocam de lugar.
+
+Na janela Medir poros, o botão **Inverter** troca entre medir o escuro e o claro. Ela tem a sua própria escolha, porque o normal é ver o material e medir os poros.
+
+## Menu do botão direito
+
+Na lista de camadas ou sobre a foto grande, um clique direito abre:
+
+- **Trocar com a anterior** e **Trocar com a seguinte** (Alt + ↑ e Alt + ↓, com a lista em foco), **Mover para o início**, **Mover para o fim** e **Voltar à ordem dos nomes**.
+- **Apagar do projeto…** (Del, com a lista em foco), que pede confirmação.
+
+A altura, as medidas e o alinhamento são guardados por nome e acompanham a foto. Se a altura dela não combina com o lugar novo, aparece o aviso de sempre. A ordem vale para o volume, o alinhamento, o GIF e as exportações, e é salva no projeto; os arquivos não são renomeados.
+
+Apagar tira a foto só do projeto. O arquivo na pasta de origem continua lá, e **Voltar às originais** a traz de volta com a altura e as medidas, mas descarta o tratamento das outras.
+
+Para o código: a ordem é `ImagesArea.order` (vazia: a dos nomes), usada por `photos.list_photos`. Mudanças passam por `move_photo` e `delete_photo`. Os dicionários por nome podem ter fotos apagadas: percorra `names()`.
+
+## Benchmarks
+
+10 fotos de 2048 × 1536 px (Maraging, bateria 4), container Linux sem GPU, mediana de 3 a 5 execuções.
+
+| Operação | Tempo |
+|---|---|
+| Inverter os tons do volume, uma vez por carga das fotos | 2 a 6 ms |
+| Malha dos voxels, normal | 27 a 34 ms |
+| Malha dos voxels, invertida | 31 a 35 ms |
+| Trocar de foto com a roda | 28 a 34 ms |
+| Mover uma foto de lugar | 230 a 250 ms |
+| Apagar uma foto | 246 a 284 ms |
+| Pôr o cursor de mão na janela toda | 0,7 ms |
+
+As operações de `benchmark_interface.py` ficaram iguais às de antes, dentro da variação entre execuções: 56,1 e 55,6 ms para abrir a pasta; 18,5 e 19,2 ms para trocar de foto; 113,4 e 113,8 ms para ir ao Volume com fotos mudadas; 187,5 e 212,4 ms para trocar claro e escuro.
+
+## Limitações
+
+- Invertido, tudo o que é escuro aparece: também a borda fora da amostra, as indentações e a barra de escala. Um recorte tira as bordas. A janela Medir poros já sabe excluir essas partes.
+- Enquanto a inversão é usada, o volume ocupa o dobro da memória.
+- Desfazer a exclusão de uma foto sem perder o tratamento das outras ainda não é possível.
+- Testado no Linux, não no Windows.

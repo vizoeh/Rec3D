@@ -2,6 +2,7 @@
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
+import pointer
 import theme
 
 
@@ -11,6 +12,7 @@ class PanelMixin:
         button.clicked.connect(lambda: slot())
         button.setToolTip(tip)
         button.setObjectName(name)
+        pointer.make_clickable(button)
         return button
 
     def _section(self, column, title):

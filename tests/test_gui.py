@@ -186,6 +186,53 @@ def test_exagero_muda_o_desenho_e_nao_a_medida(widget):
     assert (dx, dy, unit) == (0.5, 0.5, 'μm') and sizes == pytest.approx([200] * LAYERS)
 
 
+def test_medir_no_mesmo_plano_sem_unidades(widget):
+    """Antes, a tela mostrava 0: sem as unidades, só a distância em Z ia para a reta."""
+    load(widget, position_volume())
+    label = widget.measurement_tool.label
+    result = pick(widget, (10, 10, 50), (40, 50, 50))
+    assert result['total'] == (pytest.approx(50), 'px') and label(result) == '50 px'
+    result = pick(widget, (10, 10, 20), (40, 50, 50))              # Em planos diferentes, não dá para somar
+    assert result['total'] is None and label(result) == '50 px no plano XY'
+    assert label(pick(widget, (10, 10, 20), (10, 10, 50))) == '30 em Z'
+    widget.set_pixel_size(2, 'μm')                                 # Só a escala da foto
+    assert label(pick(widget, (10, 10, 50), (40, 50, 50))) == '100 μm'
+    scale = widget.scale_manager
+    scale.set_scale('y', 0.002, 'mm')                              # A mesma escala em outra unidade
+    assert scale.measure(30, 40, 0)['total'] == (pytest.approx(100), 'μm')
+
+
+def test_inverter_os_voxels_mostra_os_poros(widget):
+    """O mesmo que inverter as fotos, sem mexer nelas."""
+    random = np.random.default_rng(1)
+    volume = random.integers(0, 256, (LAYERS, HEIGHT, WIDTH), np.uint8)
+    original = volume.copy()
+    load(widget, volume)
+    widget.btn_voxel_mode.setEnabled(True)
+    widget.set_voxel_mode(True)
+    for threshold in (0, 1, 100, 255):
+        widget.threshold_spin.setValue(threshold)
+        widget.invertCheck.setChecked(False)
+        bright = widget._generate_voxel_mesh()[1]['solid']
+        widget.invertCheck.setChecked(True)
+        mesh, stats = widget._generate_voxel_mesh()
+        dark = (volume < threshold).mean()
+        assert stats['solid'] == pytest.approx(dark) and bright == pytest.approx(1 - dark)
+        assert widget.belowValue.text() == f"{main.number(dark * 100, 2)}%"      # Os rótulos não trocam
+        expected = main.build_mesh(main.VoxelRequest(
+            (volume < threshold).astype(np.uint8), widget.manager.z_edges, widget.get_cut_box(), 1, 2, 2000000))[0]
+        assert (mesh is None) == (expected is None) == (threshold == 0)
+        if mesh is not None:
+            assert np.array_equal(mesh.points, expected.points)
+    assert np.array_equal(volume, original)
+    state = widget.get_state()
+    assert state['voxel_inverted'] and widget.histogram.inverted
+    # Medir pega a superfície dos poros, que é o que está na tela
+    assert widget.voxel_actor is not None
+    widget.invertCheck.setChecked(False)
+    assert widget._voxel_request().volume is volume
+
+
 def test_exagero_automatico():
     scale = main.ScaleManager()
     scale.set_scale('x', 0.5, 'μm')

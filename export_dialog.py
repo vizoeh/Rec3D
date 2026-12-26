@@ -122,10 +122,15 @@ class ExportDialog(QDialog):
                     tr("{n} páginas, {size} MB. O TIFF só guarda um passo em Z, o médio; as espessuras de verdade "
                        "vão em um CSV ao lado.", n=count, size=size))
         elif kind == MESH:
-            text = (tr("Superfície do que está acima do limiar {threshold}, dentro dos cortes atuais. O STL não guarda "
-                       "a unidade: os números estão em {unit}.", threshold=self.volume.threshold_spin.value(),
-                       unit=self.unit) if manager.is_grayscale else
-                    tr("As fotos estão coloridas. Use Escala de cinza, na área Imagens."))
+            threshold = self.volume.threshold_spin.value()
+            if not manager.is_grayscale:
+                text = tr("As fotos estão coloridas. Use Escala de cinza, na área Imagens.")
+            elif self.volume.voxel_inverted:
+                text = tr("Superfície do que está abaixo do limiar {threshold} (os poros), dentro dos cortes atuais. "
+                          "O STL não guarda a unidade: os números estão em {unit}.", threshold=threshold, unit=self.unit)
+            else:
+                text = tr("Superfície do que está acima do limiar {threshold}, dentro dos cortes atuais. O STL não guarda "
+                          "a unidade: os números estão em {unit}.", threshold=threshold, unit=self.unit)
         else:
             window = self.volume.plotter.window_size
             text = tr("{w} × {h} px, com a posição atual da câmera.",
@@ -193,8 +198,8 @@ class ExportDialog(QDialog):
         total = self.thickness.sum()
         _, rows, columns = volume.get_cut_box()
         box = ((low / 100 * total, max(high, low + 0.01) / 100 * total), rows, columns)
-        made = solid_mesh(volume.manager.volume, self.thickness, (self.dx, self.dy), box,
-                          volume.threshold_spin.value(), self.resolution.value(), self.faces.value())
+        photos, threshold = volume.visible_solid()
+        made = solid_mesh(photos, self.thickness, (self.dx, self.dy), box, threshold, self.resolution.value(), self.faces.value())
         if made is None:
             raise ExportError(tr("Nada passa deste limiar."))
         write_mesh(path, made[0])

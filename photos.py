@@ -24,8 +24,20 @@ WORKERS = 4                     # O OpenCV libera o Python enquanto lê, grava e
 _READ_FLAGS = cv2.IMREAD_ANYCOLOR | cv2.IMREAD_ANYDEPTH | cv2.IMREAD_IGNORE_ORIENTATION
 
 
+_order = {}     # Nome da foto -> posição, quando a ordem escolhida não é a dos nomes
+
+
+def set_order(names):
+    """Ordem das fotos em list_photos(), para todo o programa. Vazia: a dos nomes."""
+    global _order
+    _order = {name: i for i, name in enumerate(names)}
+
+
 def list_photos(folder):
-    return sorted(f for f in Path(folder).iterdir() if f.suffix.lower() in VALID_EXTENSIONS)
+    """As fotos da pasta, na ordem escolhida. Uma que não está nela vai para o fim."""
+    order, last = _order, len(_order)
+    return sorted((f for f in Path(folder).iterdir() if f.suffix.lower() in VALID_EXTENSIONS),
+                  key=lambda f: (order.get(f.name, last), f))
 
 
 def bit_depth(peak):

@@ -3,6 +3,7 @@ import math
 
 METERS = {'nm': 1e-9, 'μm': 1e-6, 'mm': 1e-3, 'cm': 1e-2}
 AUTO_HEIGHT = 0.25      # Altura desenhada no exagero automático, em relação ao maior lado
+SAME_PLANE = 1e-3       # Diferença em Z, em px internos, até a qual dois pontos estão no mesmo plano
 FLAT = 0.1              # Abaixo disto, a proporção real fica fina demais para ver as camadas
 
 
@@ -63,12 +64,21 @@ class ScaleManager:
     def measure(self, dx, dy, dz):
         """
         Distâncias em px internos do volume. Devolve {'x': (valor, unidade), ..., 'total': ...}.
-        O total é None quando as unidades não podem ser somadas.
+        'plane' é a distância vista de cima, só com X e Y. O total é None quando as unidades não podem
+        ser somadas; com os dois pontos no mesmo plano, ele não depende da unidade das alturas.
         """
         real = self.real_sizes([dz])
+        plane = None
+        if self.unit_x == self.unit_y:
+            plane = math.hypot(dx * self.scale_x, dy * self.scale_y), self.unit_x
+        elif self.unit_x in METERS and self.unit_y in METERS:
+            ratio = METERS[self.unit_y] / METERS[self.unit_x]
+            plane = math.hypot(dx * self.scale_x, dy * self.scale_y * ratio), self.unit_x
+        total = real and (math.hypot(dx * real[0], dy * real[1], real[2][0]), real[3])
         return {
             'x': (dx * self.scale_x, self.unit_x),
             'y': (dy * self.scale_y, self.unit_y),
             'z': (dz * self.z_step, self.height_unit),
-            'total': real and (math.hypot(dx * real[0], dy * real[1], real[2][0]), real[3]),
+            'plane': plane,
+            'total': total or (plane if abs(dz) < SAME_PLANE else None),
         }

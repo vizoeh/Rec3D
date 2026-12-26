@@ -4,7 +4,7 @@
 
 **Arquivo > Medir poros…** (Ctrl+M) ou o botão **Medir poros…** da área Volume, em **Voxels**. É preciso ter as fotos em escala de cinza, o tamanho do pixel, as alturas e a unidade delas. O que faltar aparece no alto do painel, para completar ali mesmo.
 
-1. Escolha o que medir: o que é escuro (poros e trincas) ou o que é claro (partículas, inclusões claras).
+1. Escolha o que medir: o que é escuro (poros e trincas) ou o que é claro (partículas, inclusões claras). O botão **Inverter** troca entre os dois sem mexer nas fotos.
 2. Ajuste o **limiar**. A foto mostra em vermelho o que ele pega. É o mesmo limiar da área Volume.
 3. Clique em **Medir**. Só o que está dentro dos cortes da área Volume entra na conta.
 4. Clique em um poro na foto para achá-lo na tabela, ou em uma linha da tabela para ir até ele.

@@ -17,6 +17,7 @@ class VolumeManager:
     """
     def __init__(self):
         self.volume = None
+        self._negative = None               # Cópia com os tons invertidos, só enquanto é usada
         self.dims = (0, 0, 0)
         self.is_grayscale = False
         self.revision = 0                   # Muda a cada carga de fotos ou de espessuras
@@ -32,6 +33,18 @@ class VolumeManager:
     def z_edges(self):
         """Fronteiras das camadas em px, começando em 0: uma a mais que o número de camadas."""
         return np.concatenate([[0.0], self.z_cumulative])
+
+    def negative(self):
+        """O volume com os tons invertidos (255 - tom), calculado uma vez por carga das fotos."""
+        if self._negative is None:
+            result = np.empty_like(self.volume)
+            photos.for_each(range(len(result)), lambda i: np.invert(self.volume[i], out=result[i]))
+            self._negative = result
+        return self._negative
+
+    def release(self):
+        """Libera a memória das fotos."""
+        self.volume = self._negative = None
 
     def load_stack(self, folder, progress=None):
         """
@@ -63,7 +76,7 @@ class VolumeManager:
                 volume[i] = image
 
         photos.for_each(range(len(files)), load, progress)
-        self.volume = volume
+        self.volume, self._negative = volume, None
         self.dims = volume.shape[:3]
         self.is_grayscale = volume.ndim == 3
         self._set_thicknesses(np.ones(self.dims[0]))

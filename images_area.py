@@ -5,8 +5,9 @@ from pathlib import Path
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
-                               QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
+                               QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
                                QScrollArea, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
 import background
@@ -106,6 +107,7 @@ class ImagesArea(PanelMixin, QWidget):
     folder_opened = Signal(str)
     images_changed = Signal()               # As fotos ou a quantidade delas mudaram
     heights_changed = Signal()
+    order_changed = Signal()                # Uma foto foi apagada ou mudou de lugar
     scale_defined = Signal(float, str)      # Tamanho do pixel atual e unidade
     pixel_size_changed = Signal(float)      # Quantas vezes o pixel ficou maior
     position_changed = Signal(str)          # Posição do mouse, já escrita por extenso
@@ -132,7 +134,11 @@ class ImagesArea(PanelMixin, QWidget):
         self.crop = None
         self.backup_crop = None
 
-        # Tudo por nome de arquivo
+        # Nomes na ordem escolhida, ou vazia quando a ordem é a dos nomes
+        self.order = []
+        photos.set_order([])
+
+        # Tudo por nome de arquivo. Pode haver nomes de fotos apagadas: use names() para percorrer
         self.heights = {}           # Texto digitado
         self.measurements = {}      # Linhas [x0, y0, x1, y1] em px da foto original
         self.frames = {}            # Matriz 3x3 que leva a foto original à atual
@@ -145,6 +151,9 @@ class ImagesArea(PanelMixin, QWidget):
         self.setup_ui()
         self.imageList.itemDoubleClicked.connect(lambda _: self.show_image_tab())
         layers.selected.connect(self.show_layer)
+        self._build_photo_menu()
+        layers.menu_requested.connect(self.open_photo_menu)
+        self.view.menu_requested.connect(self.open_photo_menu)
         self.refresh_display()
 
     # Construção da tela
@@ -161,6 +170,8 @@ class ImagesArea(PanelMixin, QWidget):
         centre.addWidget(self._build_overlay_options())
         self.view = PhotoView()
         self.view.format_line = self.format_line
+        self.view.wheel_steps = True
+        self.view.photo_stepped.connect(self.step_photo)
         self.view.cursor_moved.connect(self.show_position)
         self.view.line_drawn.connect(self.add_measurement)
         self.view.bar_changed.connect(self.update_scale_options)
@@ -183,7 +194,7 @@ class ImagesArea(PanelMixin, QWidget):
         self.tool_buttons = {}
         group = QButtonGroup(self)
         for tool, text, tip in (
-            (SELECT, tr("Mover"), tr("Arraste para mover a foto e use a roda do mouse para o zoom.")),
+            (SELECT, tr("Mover"), tr("Arraste para mover a foto. A roda do mouse troca de foto, e Ctrl + roda dá zoom.")),
             (MEASURE, tr("Medir"), tr("Arraste sobre a foto para medir uma distância.")),
             (SCALE, tr("Escala"), tr("Define o tamanho do pixel pela barra gravada na foto.")),
             (CROP, tr("Recorte"), tr("Desenha a área que será mantida em todas as imagens. Depois, volte aqui para ajustar.")),
@@ -334,7 +345,8 @@ class ImagesArea(PanelMixin, QWidget):
             tr("Volta as imagens ao que eram antes da primeira redução.\nO que foi feito depois dela também é desfeito, exceto a escala de cinza."))
         self.reloadButton = self._button(
             tr("Voltar às originais"), self.reload_originals,
-            tr("Copia de novo as fotos da pasta de origem e descarta todo o tratamento."))
+            tr("Copia de novo as fotos da pasta de origem e descarta todo o tratamento.\n"
+               "As fotos apagadas do projeto também voltam."))
         self.uncropButton = self._button(
             tr("Desfazer recorte"), self.undo_crop,
             tr("Volta à foto inteira e mantém os outros tratamentos.\nPara mudar o tamanho do recorte, use Recorte, acima da foto."))
@@ -417,6 +429,118 @@ class ImagesArea(PanelMixin, QWidget):
             tr("Situação"), tr("Deslocamento X e Y"), tr("Rotação"), tr("Ampliação"), tr("Regiões em comum"))]
         section.addWidget(self.alignValues)
 
+    # Ordem das fotos e fotos apagadas
+
+    def _build_photo_menu(self):
+        self.photoMenu = QMenu(self)
+        self.photo_actions = {}
+        for key, text, shortcut, slot in (
+            ('previous', tr("Trocar com a anterior"), "Alt+Up", lambda: self.move_current(self.layer_panel.row() - 1)),
+            ('next', tr("Trocar com a seguinte"), "Alt+Down", lambda: self.move_current(self.layer_panel.row() + 1)),
+            ('first', tr("Mover para o início"), None, lambda: self.move_current(0)),
+            ('last', tr("Mover para o fim"), None, lambda: self.move_current(self.imageList.count() - 1)),
+            ('sort', tr("Voltar à ordem dos nomes"), None, self.sort_by_name),
+            ('delete', tr("Apagar do projeto…"), "Del", self.ask_delete),
+        ):
+            if key in ('sort', 'delete'):
+                self.photoMenu.addSeparator()
+            action = self.photoMenu.addAction(text)
+            action.triggered.connect(lambda _, run=slot: run())
+            if shortcut:    # Só com a lista em foco: Del também apaga texto nos campos
+                action.setShortcut(QKeySequence(shortcut))
+                action.setShortcutContext(Qt.WidgetShortcut)
+                self.imageList.addAction(action)
+            self.photo_actions[key] = action
+
+    def open_photo_menu(self, position):
+        if self.names():
+            self.update_photo_menu()
+            self.photoMenu.popup(position)
+
+    def update_photo_menu(self):
+        row, count, actions = self.layer_panel.row(), self.imageList.count(), self.photo_actions
+        for key in ('previous', 'first'):
+            actions[key].setEnabled(row > 0)
+        for key in ('next', 'last'):
+            actions[key].setEnabled(row < count - 1)
+        actions['sort'].setEnabled(bool(self.order))
+        actions['delete'].setEnabled(count > 1)
+
+    def step_photo(self, step):
+        """A roda do mouse sobre a foto: vai para a seguinte ou a anterior."""
+        if self.names():
+            self.imageList.setCurrentRow(min(max(self.layer_panel.row() + step, 0), self.imageList.count() - 1))
+
+    def set_order(self, names):
+        """Guarda a ordem das fotos e a usa no programa todo: volume, alinhamento, GIF e exportações."""
+        names = list(names)
+        self.order = [] if names == [f.name for f in sorted(map(Path, names))] else names
+        photos.set_order(self.order)
+
+    def move_current(self, target):
+        if self.names() and 0 <= target < self.imageList.count():
+            self.move_photo(self.current_name(), target)
+
+    def move_photo(self, name, target):
+        """Leva a foto para a posição target. Altura, medidas e alinhamento são por nome e vão junto."""
+        names = self.names()
+        row = names.index(name)
+        if row == target:
+            return
+        self.store_height()
+        names.insert(target, names.pop(row))
+        self.set_order(names)
+        self.layer_panel.move_row(row, target)
+        self._after_reorder()
+        self.message.emit(tr("Imagem {name} agora é a {n}ª. A altura foi junto.", name=Path(name).stem, n=target + 1))
+
+    def sort_by_name(self):
+        name = self.current_name()
+        self.store_height()
+        self.set_order([])
+        self.refresh_display()
+        self.imageList.setCurrentRow(self.names().index(name))
+        self._after_reorder()
+
+    def _after_reorder(self):
+        self.update_details()
+        self.update_overlay()       # A imagem anterior pode ser outra
+        self.images_changed.emit()
+        self.order_changed.emit()
+
+    def ask_delete(self):
+        name = self.current_name()
+        if name is None or self.imageList.count() < 2:
+            return
+        answer = QMessageBox.question(self, tr("Apagar do projeto"), tr(
+            "Apagar a imagem {name} deste projeto?\n\nO arquivo na sua pasta não é apagado. Para trazer a imagem de "
+            "volta, use Voltar às originais, que também descarta o tratamento.", name=name),
+            QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
+        if answer == QMessageBox.Yes:
+            self.delete_photo(name)
+
+    def delete_photo(self, name):
+        """
+        Tira a foto do projeto. A original, na pasta de origem, continua lá. A altura e as medidas
+        ficam guardadas, para quando ela voltar por Voltar às originais.
+        """
+        self.store_height()
+        self.set_tool(SELECT)
+
+        def delete(progress):
+            photos.flush()      # Uma gravação atrasada traria a foto de volta
+            for folder in (self.stack_dir, self.backup_dir, self.uncropped_dir):
+                (folder / name).unlink(missing_ok=True)
+
+        def finish():
+            for values in (self.frames, self.backup_frames, self.alignment, self.backup_alignment):
+                values.pop(name, None)
+
+        if self.work(mark("Falha ao apagar a imagem"), delete, finish):
+            self.set_order(self.names())
+            self.order_changed.emit()
+            self.message.emit(tr("Imagem {name} apagada do projeto", name=Path(name).stem))
+
     # Fotos de trabalho
 
     def files(self):
@@ -453,6 +577,7 @@ class ImagesArea(PanelMixin, QWidget):
         if self.selected_dir is None or Path(self.selected_dir) != folder:
             self.heightEdit.setProperty('name', None)   # O texto no campo é do trabalho anterior
             self.heights, self.measurements = {}, {}
+            self.set_order([])
             self.imageList.setCurrentRow(0)
         self.selected_dir = str(folder)
         self.reload_originals()
@@ -1107,6 +1232,7 @@ class ImagesArea(PanelMixin, QWidget):
             return {name: frame.tolist() for name, frame in frames.items()}
         return {
             'source_dir': self.selected_dir,
+            'order': list(self.order),
             'resample': self.resample,
             'backup_resample': self.backup_resample,
             'crop': self.crop and list(self.crop),
@@ -1134,6 +1260,7 @@ class ImagesArea(PanelMixin, QWidget):
         """As fotos do projeto já devem estar em stack_dir."""
         self.heightEdit.setProperty('name', None)   # O campo ainda tem o texto do trabalho anterior
         self.selected_dir = state['source_dir']
+        self.set_order(state.get('order', []))
         self.resample = state['resample']
         self.backup_resample = state['backup_resample']
         self.crop = None

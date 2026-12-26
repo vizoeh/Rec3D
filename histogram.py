@@ -39,13 +39,16 @@ class Histogram(QWidget):
                            "Arraste a linha para mudar o limiar."))
         self.values = None
         self.threshold = 128
+        self.inverted = False       # Destaca os tons abaixo do limiar
 
     def set_values(self, values):
         self.values = values
         self.update()
 
-    def set_threshold(self, threshold):
+    def set_threshold(self, threshold, inverted=None):
         self.threshold = threshold
+        if inverted is not None:
+            self.inverted = inverted
         self.update()
 
     def fraction(self):
@@ -68,7 +71,8 @@ class Histogram(QWidget):
                 shape.append(QPointF(left + width / 256, base - height))
             shape.append(QPointF(width, base))
             painter.setPen(Qt.NoPen)
-            for color, start, end in ((c.border, 0, line), (c.accent_text, line, width)):
+            below, above = (c.accent_text, c.border) if self.inverted else (c.border, c.accent_text)
+            for color, start, end in ((below, 0, line), (above, line, width)):
                 painter.save()
                 painter.setClipRect(int(start), 0, int(np.ceil(end - start)), base)
                 painter.setBrush(QColor(color))

@@ -1,7 +1,7 @@
-"""Botão que troca o idioma, e os textos que o próprio Qt escreve (Salvar, Cancelar, Copiar...)."""
+"""Menu que troca o idioma, e os textos que o próprio Qt escreve (Salvar, Cancelar, Copiar...)."""
 from PySide6.QtCore import QCoreApplication, QLocale, QTranslator, Signal
 from PySide6.QtGui import QActionGroup
-from PySide6.QtWidgets import QMenu, QToolButton
+from PySide6.QtWidgets import QMenu
 
 import i18n
 from i18n import mark, tr
@@ -40,21 +40,15 @@ def apply_language(code):
         QCoreApplication.installTranslator(_qt_texts)
 
 
-class LanguageButton(QToolButton):
+class LanguageMenu(QMenu):
     chosen = Signal(str)
 
-    def __init__(self):
-        super().__init__()
-        available = i18n.languages()
-        self.setText(available[i18n.current()]['name'])
-        self.setToolTip("Idioma / Language")
-        self.setPopupMode(QToolButton.InstantPopup)
-        menu = QMenu(self)
-        group = QActionGroup(menu)
-        for code, language in available.items():
-            action = menu.addAction(language['name'])
+    def __init__(self, parent=None):
+        super().__init__("Idioma / Language", parent)     # Nos dois, para quem não lê o idioma atual
+        group = QActionGroup(self)
+        for code, language in i18n.languages().items():
+            action = self.addAction(language['name'])
             action.setCheckable(True)
             action.setChecked(code == i18n.current())
             action.triggered.connect(lambda _, code=code: self.chosen.emit(code))
             group.addAction(action)
-        self.setMenu(menu)

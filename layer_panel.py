@@ -127,6 +127,7 @@ class ZProfile(QWidget):
 
 class LayerPanel(QFrame):
     selected = Signal(int)
+    menu_requested = Signal(QPoint)     # Clique direito em uma foto da lista, em px do monitor
 
     def __init__(self):
         super().__init__()
@@ -158,12 +159,28 @@ class LayerPanel(QFrame):
         body.addWidget(self.imageList)
         layout.addLayout(body)
 
+        self.imageList.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.imageList.customContextMenuRequested.connect(self._on_menu)
         self.imageList.currentRowChanged.connect(self._on_row_changed)
         self.profile.clicked.connect(self.imageList.setCurrentRow)
 
     def _on_row_changed(self, row):
         self.profile.show_layers(self.profile.sizes, row)
         self.selected.emit(row)
+
+    def _on_menu(self, position):
+        item = self.imageList.itemAt(position)
+        if item is not None:
+            self.imageList.setCurrentItem(item)
+            self.menu_requested.emit(self.imageList.viewport().mapToGlobal(position))
+
+    def move_row(self, row, target):
+        """Leva uma foto para outra posição e a deixa selecionada, sem reler as fotos."""
+        self.imageList.blockSignals(True)
+        self.imageList.insertItem(target, self.imageList.takeItem(row))
+        self.imageList.setCurrentRow(target)
+        self.imageList.blockSignals(False)
+        self._on_row_changed(target)
 
     def row(self):
         return self.imageList.currentRow()

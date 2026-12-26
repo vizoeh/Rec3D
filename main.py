@@ -11,7 +11,7 @@ from dialogs import UNITS
 from histogram import Histogram, tone_histogram
 from i18n import tr
 from images_area import ImagesArea, number, significant
-from language_menu import LanguageButton, apply_language
+from language_menu import LanguageMenu, apply_language
 from layer_panel import LayerPanel, read_thumbnails
 from panel import NumberSpin, PanelMixin
 from scale import METERS, ScaleManager
@@ -20,6 +20,7 @@ from photo_view import CLICK_DISTANCE
 from pores_window import DEFAULTS, PoresWindow
 from start_page import StartPage, encode_thumbnail
 import i18n
+import pointer
 import preferences
 import theme
 import workspace
@@ -34,7 +35,7 @@ import numpy as np
 
 from PySide6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QFileDialog, QLabel, QFrame,
                                QMainWindow, QStackedWidget, QApplication, QSpinBox, QMessageBox, QComboBox, QDoubleSpinBox, QScrollArea, QMenu, QToolButton,
-                               QButtonGroup, QGridLayout)
+                               QButtonGroup, QCheckBox, QGridLayout)
 from PySide6.QtCore import QEvent, QObject, Signal, QLocale, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QIcon, QKeySequence
 from pyvistaqt import QtInteractor
@@ -118,6 +119,16 @@ class MeasurementTool(QObject):
             return None
         return self.scale_manager.measure(*np.abs(self.points[1] - self.points[0]))
 
+    @staticmethod
+    def label(result):
+        """Texto sobre a reta. Sem o total, diz que a distância é só a vista de cima."""
+        if result['total']:
+            return with_unit(*result['total'])
+        plane = result['plane']
+        if plane and plane[0]:
+            return tr("{distance} no plano XY", distance=with_unit(*plane))
+        return tr("{distance} em Z", distance=with_unit(*result['z']))
+
     def redraw(self):
         """Refaz as marcas. Quem chama renderiza."""
         for name in self.MARKS:
@@ -134,7 +145,7 @@ class MeasurementTool(QObject):
             actors.append(self.plotter.add_mesh(
                 pv.Line(*points), line_width=theme.px(3), name='measure_line', **style))
             self.plotter.add_point_labels(
-                [points.mean(axis=0)], [with_unit(*(result['total'] or result['z']))],
+                [points.mean(axis=0)], [self.label(result)],
                 point_size=0, font_size=theme.px(14), text_color=theme.MARK, shape_color=theme.MARK_OUTLINE,
                 shape_opacity=1, margin=theme.px(4), always_visible=True, pickable=False,
                 reset_camera=False, name='measure_text', render=False)
@@ -183,6 +194,7 @@ class VolumeWidget(PanelMixin, QWidget):
         
         # Parâmetros do modo voxel
         self.voxel_threshold = 128
+        self.voxel_inverted = False     # Mostra o que está abaixo do limiar: os poros
         self.voxel_resolution = 2
         self.voxel_limit = 2000000
         
@@ -277,6 +289,11 @@ class VolumeWidget(PanelMixin, QWidget):
 
     def _build_voxels(self, column):
         section = self._section(column, tr("Limiar"))
+        self.invertCheck = QCheckBox(tr("Inverter: ver os poros"))
+        self.invertCheck.setToolTip(tr("Mostra o que é mais escuro que o limiar, no lugar do material.\n"
+                                       "As fotos não mudam. A medida e a exportação da malha seguem o que está na tela."))
+        self.invertCheck.toggled.connect(self.on_voxel_param_changed)
+        section.addWidget(self.invertCheck)
         self.histogram = Histogram()
         self.histogram.moved.connect(self.preview_threshold)
         self.histogram.released.connect(self.on_voxel_param_changed)
@@ -289,7 +306,8 @@ class VolumeWidget(PanelMixin, QWidget):
         self.threshold_spin.setValue(self.voxel_threshold)
         self.threshold_spin.setKeyboardTracking(False)
         self.threshold_spin.valueChanged.connect(self.on_voxel_param_changed)
-        self._row(section, tr("Tom mínimo"), self.threshold_spin)
+        self.thresholdLabel = QLabel(tr("Tom mínimo"))
+        self._row(section, self.thresholdLabel, self.threshold_spin)
         self.shareValue = self._value(section, tr("Acima do limiar"))
         self.belowValue = self._value(section, tr("Abaixo (poros escuros)"))
         section.addWidget(self._button(tr("Medir poros…"), self.pores_requested.emit,
@@ -352,7 +370,7 @@ class VolumeWidget(PanelMixin, QWidget):
         rows.setContentsMargins(0, 0, 0, 0)
         rows.setSpacing(theme.px(7))
         self.measureFields = {key: self._value(rows, text) for key, text in (
-            ('total', tr("Distância")), ('x', tr("Em X")), ('y', tr("Em Y")), ('z', tr("Em Z")))}
+            ('total', tr("Distância")), ('plane', tr("No plano XY")), ('x', tr("Em X")), ('y', tr("Em Y")), ('z', tr("Em Z")))}
         section.addWidget(self.measureValues)
         self.measure_result = self._note(section)
 
@@ -603,7 +621,9 @@ class VolumeWidget(PanelMixin, QWidget):
 
     def on_voxel_param_changed(self):
         '''Callback para mudanças nos parâmetros'''
-        self.histogram.set_threshold(self.threshold_spin.value())
+        self.voxel_inverted = self.invertCheck.isChecked()
+        self.thresholdLabel.setText(tr("Abaixo do tom") if self.voxel_inverted else tr("Tom mínimo"))
+        self.histogram.set_threshold(self.threshold_spin.value(), self.voxel_inverted)
         if self.visualization_mode == 'voxels':
             self.voxel_threshold = self.threshold_spin.value()
             self.voxel_resolution = self.resolution_spin.value()
@@ -617,9 +637,18 @@ class VolumeWidget(PanelMixin, QWidget):
         self.threshold_spin.blockSignals(False)
         self.show_share(self.histogram.fraction())
 
-    def show_share(self, solid):
-        self.shareValue.setText(f"{number(solid * 100, 2)}%")
-        self.belowValue.setText(f"{number(100 - solid * 100, 2)}%")
+    def show_share(self, above):
+        self.shareValue.setText(f"{number(above * 100, 2)}%")
+        self.belowValue.setText(f"{number(100 - above * 100, 2)}%")
+
+    def visible_solid(self):
+        """
+        (volume, limiar) do que os voxels mostram: o que é >= limiar. Invertido, vem o negativo do
+        volume, e nele isso é o que está abaixo do limiar escolhido. As fotos não mudam.
+        """
+        if self.voxel_inverted:
+            return self.manager.negative(), 256 - self.threshold_spin.value()
+        return self.manager.volume, self.threshold_spin.value()
 
     def update_histogram(self):
         if self.manager.volume is not None and self.manager.is_grayscale:
@@ -638,8 +667,8 @@ class VolumeWidget(PanelMixin, QWidget):
         self._show_voxels(*self.voxel_builder.start(self._voxel_request()))
 
     def _voxel_request(self):
-        return VoxelRequest(self.manager.volume, self.manager.z_edges, self.get_cut_box(),
-                            self.voxel_threshold, self.voxel_resolution, self.voxel_limit)
+        volume, threshold = self.visible_solid()
+        return VoxelRequest(volume, self.manager.z_edges, self.get_cut_box(), threshold, self.voxel_resolution, self.voxel_limit)
 
     def _show_voxels(self, mesh, stats):
         """stats é None quando a malha é só uma prévia, ou o erro que impediu a completa."""
@@ -653,10 +682,12 @@ class VolumeWidget(PanelMixin, QWidget):
         elif isinstance(stats, Exception):
             self.voxel_info_label.setText(tr("Não foi possível montar os voxels:\n{error}", error=stats))
         elif mesh is None:
-            self.show_share(0.0)
-            self.voxel_info_label.setText(tr("Nenhum px chega a este tom. Diminua o limiar."))
+            self.show_share(float(self.voxel_inverted))
+            self.voxel_info_label.setText(tr("Nenhum px é mais escuro que este tom. Aumente o limiar.")
+                                          if self.voxel_inverted else
+                                          tr("Nenhum px chega a este tom. Diminua o limiar."))
         else:
-            self.show_share(stats['solid'])
+            self.show_share(1 - stats['solid'] if self.voxel_inverted else stats['solid'])
             text = tr("{n} faces.", n=QLocale().toString(stats['faces']))
             if stats['resolution'] > self.voxel_resolution:
                 text += " " + tr("Voxel aumentado para {size} px, para caber no limite.", size=stats['resolution'])
@@ -784,6 +815,7 @@ class VolumeWidget(PanelMixin, QWidget):
             'interpolation_mode': self.interpolCombo.currentData() if self.interpolCombo.currentIndex() else 'adaptive',
             'voxel_mode': self.btn_voxel_mode.isChecked(),
             'voxel_threshold': self.threshold_spin.value(),
+            'voxel_inverted': self.invertCheck.isChecked(),
             'voxel_resolution': self.resolution_spin.value(),
             'voxel_limit': self.limit_spin.value(),
             'scale': {
@@ -811,7 +843,7 @@ class VolumeWidget(PanelMixin, QWidget):
         self.scale_manager.exaggeration = state['exaggeration'] or 1.0
 
         widgets = (*self.sliders.values(), self.interpolCombo,
-                   self.threshold_spin, self.resolution_spin, self.limit_spin)
+                   self.threshold_spin, self.invertCheck, self.resolution_spin, self.limit_spin)
         for widget in widgets:
             widget.blockSignals(True)
         for axis, slider in self.sliders.items():
@@ -822,6 +854,7 @@ class VolumeWidget(PanelMixin, QWidget):
         self.interpolCombo.setCurrentIndex(self.interpolCombo.findData(
             state['interpolation_mode'] if state['interpolation'] else 'none'))
         self.threshold_spin.setValue(state['voxel_threshold'])
+        self.invertCheck.setChecked(state.get('voxel_inverted', False))
         self.resolution_spin.setValue(state['voxel_resolution'])
         self.limit_spin.setValue(state['voxel_limit'])
         for widget in widgets:
@@ -834,7 +867,7 @@ class VolumeWidget(PanelMixin, QWidget):
 
         self.memory = layers or None
         self.framed = False
-        self.manager.volume = None
+        self.manager.release()
         self.manager.is_grayscale = False
         self.sync_interpol()
         self.reload_volume()
@@ -906,6 +939,7 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(QIcon(os.path.join(os.path.dirname(__file__), 'icon.ico')))
         theme.load_fonts()
         theme.apply(preferences.load()['dark'])
+        pointer.watch()
         self.resize(theme.px(1280), theme.px(700))
 
         self.project_path = None
@@ -952,6 +986,7 @@ class MainWindow(QMainWindow):
         self.page_images.folder_opened.connect(self.on_folder_opened)
         self.page_images.images_changed.connect(self.update_footer)
         self.page_images.heights_changed.connect(self.update_footer)
+        self.page_images.order_changed.connect(self.on_order_changed)
         self.page_images.position_changed.connect(self.positionLabel.setText)
         self.page_images.message.connect(self.show_message)
         self.page_images.scale_defined.connect(self.on_scale_defined)
@@ -960,6 +995,7 @@ class MainWindow(QMainWindow):
         self.page_volume.grayscale_requested.connect(self.convert_for_voxels)
         self.page_volume.pores_requested.connect(self.open_pores)
 
+        pointer.apply(self)
         self.on_scale_changed()
         self.saved_signature = self.signature()
         self.show_start()
@@ -1002,6 +1038,19 @@ class MainWindow(QMainWindow):
         self.fileButton.setMenu(self.fileMenu)
         self.fileButton.setPopupMode(QToolButton.InstantPopup)
         left.addWidget(self.fileButton)
+        self.preferencesMenu = QMenu(self)
+        self.darkAction = self.preferencesMenu.addAction(tr("Modo escuro"))
+        self.darkAction.setCheckable(True)
+        self.darkAction.setChecked(theme.current.dark)
+        self.darkAction.triggered.connect(lambda _: self.toggle_theme())
+        self.languageMenu = LanguageMenu(self.preferencesMenu)
+        self.languageMenu.chosen.connect(self.change_language)
+        self.preferencesMenu.addMenu(self.languageMenu)
+        self.preferencesButton = QToolButton()
+        self.preferencesButton.setText(tr("Preferências"))
+        self.preferencesButton.setMenu(self.preferencesMenu)
+        self.preferencesButton.setPopupMode(QToolButton.InstantPopup)
+        left.addWidget(self.preferencesButton)
         self.projectLabel = QLabel()
         self.projectLabel.setObjectName('title')
         left.addWidget(self.projectLabel)
@@ -1028,12 +1077,6 @@ class MainWindow(QMainWindow):
         right = QHBoxLayout()
         right.setSpacing(theme.px(8))
         right.addStretch()
-        self.themeButton = QPushButton(clicked=self.toggle_theme)
-        self.themeButton.setText(tr("Modo claro") if theme.current.dark else tr("Modo escuro"))
-        self.languageButton = LanguageButton()
-        self.languageButton.chosen.connect(self.change_language)
-        right.addWidget(self.languageButton)
-        right.addWidget(self.themeButton)
         self.saveButton = QPushButton(tr("Salvar projeto"), clicked=lambda: self.save())
         self.saveButton.setObjectName('primary')
         right.addWidget(self.saveButton)
@@ -1133,7 +1176,7 @@ class MainWindow(QMainWindow):
 
     def toggle_theme(self):
         dark = theme.apply(not theme.current.dark).dark
-        self.themeButton.setText(tr("Modo claro") if dark else tr("Modo escuro"))
+        self.darkAction.setChecked(dark)
         self.logo.setPixmap(theme.logo(theme.px(28)))
         self.start_page.apply_theme()
         self.page_images.update_theme()
@@ -1175,7 +1218,7 @@ class MainWindow(QMainWindow):
         old.saved_timer.stop()
         old.page_volume.voxel_builder.cancel()
         old.page_volume.plotter.close()
-        old.page_volume.manager.volume = None   # Libera a memória das fotos
+        old.page_volume.manager.release()
         old.hide()      # close() perguntaria se quer salvar
 
     ### Escala e volume
@@ -1195,6 +1238,12 @@ class MainWindow(QMainWindow):
     def image_files(self):
         """ Nome e versão das fotos: muda quando alguma é alterada. """
         return [(f.name, photos.stamp(f)) for f in self.page_images.files()]
+
+    def on_order_changed(self):
+        """ Uma foto saiu ou mudou de lugar. A lista também aparece com o volume na tela. """
+        self.page_volume.clear_measurement()    # Os pontos estavam sobre as fotos de antes
+        if self.areas.currentIndex() == VOLUME:
+            self.update_volume()
 
     def convert_for_voxels(self):
         self.page_images.run_grayscale()

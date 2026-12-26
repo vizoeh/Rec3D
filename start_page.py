@@ -6,6 +6,7 @@ from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt, Signal
 from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+import pointer
 import preferences
 import theme
 from i18n import tr
@@ -104,6 +105,7 @@ class StartPage(QWidget):
             path = Path(item['path'])
             button = QPushButton(f"{path.stem}\n{describe(item.get('info'))}")
             button.setObjectName('recent')
+            pointer.make_clickable(button)
             button.setFixedWidth(theme.px(380))
             button.setToolTip(str(path))
             pixmap = QPixmap()

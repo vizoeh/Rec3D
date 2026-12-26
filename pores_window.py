@@ -321,7 +321,15 @@ class PoresWindow(PanelMixin, QDialog):
         self.phaseCombo.addItem(tr("Escuro: poros e trincas"), False)
         self.phaseCombo.addItem(tr("Claro: partículas"), True)
         self.phaseCombo.setCurrentIndex(int(self.state['bright']))
-        section.addWidget(self.phaseCombo)
+        # Sem isto, o texto mais longo não deixaria espaço para o botão
+        self.phaseCombo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.phaseCombo.setMinimumContentsLength(10)
+        row = QHBoxLayout()
+        row.addWidget(self.phaseCombo, stretch=1)
+        row.addWidget(self._button(
+            tr("Inverter"), lambda: self.phaseCombo.setCurrentIndex(1 - self.phaseCombo.currentIndex()),
+            tr("Troca entre medir o que é mais escuro e o que é mais claro que o limiar. As fotos não mudam.")))
+        section.addLayout(row)
         row = QHBoxLayout()
         row.addWidget(QLabel(tr("Limiar")))
         self.thresholdSlider = QSlider(Qt.Horizontal)

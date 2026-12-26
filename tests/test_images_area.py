@@ -295,13 +295,13 @@ def test_modo_escuro_e_lembrado_e_nao_muda_as_fotos(window, source, app):
     open_folder(window, source)
     window.show_area(main.VOLUME)
     before = window.image_files()
-    window.themeButton.click()
+    window.darkAction.trigger()
     assert theme.current.dark and preferences.load()['dark']
     red = window.page_volume.plotter.background_color.float_rgb[0]
     assert red == pytest.approx(0x19 / 255, abs=0.01)
     assert window.image_files() == before
     assert main.preferences.load()['dark']
-    window.themeButton.click()
+    window.darkAction.trigger()
     assert not theme.current.dark and not preferences.load()['dark']
 
 

@@ -1,7 +1,7 @@
 """Foto da camada, com zoom, medição, barra de escala e recorte feitos sobre ela."""
 from collections import OrderedDict
 
-from PySide6.QtCore import QLineF, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QLineF, QPoint, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView
 
@@ -13,6 +13,7 @@ SELECT, MEASURE, SCALE, CROP = 'select', 'measure', 'scale', 'crop'
 CLICK_DISTANCE = 4      # Movimento, em px de tela, até o qual o gesto é um clique
 MIN_CROP = 5            # Menor lado do recorte, em px da foto
 LEVEL = 0.03            # Inclinação até a qual a barra de escala é considerada horizontal
+WHEEL_STEP = 120        # Quanto o Qt conta por passo da roda
 MAX_ZOOM = 40           # px de tela por px da foto
 
 
@@ -32,6 +33,8 @@ class PhotoView(QGraphicsView):
     line_drawn = Signal(QPointF, QPointF)       # Medida nova
     bar_changed = Signal()                      # Pontas da barra de escala
     crop_changed = Signal()
+    photo_stepped = Signal(int)                 # -1: foto anterior; 1: seguinte
+    menu_requested = Signal(QPoint)             # Clique direito sobre a foto, em px do monitor
 
     def __init__(self, parent=None):
         self.photo = QGraphicsPixmapItem()
@@ -58,6 +61,8 @@ class PhotoView(QGraphicsView):
         self.format_line = lambda a, b: ''
         self.bar = []           # Até duas pontas da barra de escala
         self.crop = None        # QRectF
+        self.wheel_steps = False    # A roda troca de foto, e Ctrl + roda dá o zoom
+        self._wheel = 0             # Quanto a roda girou desde a última troca
         self.fitted = True      # A foto acompanha o tamanho da janela até o primeiro zoom
         self._draft = None      # Medida sendo desenhada
         self._second = False    # O primeiro clique já marcou uma ponta: o próximo marca a outra
@@ -150,8 +155,18 @@ class PhotoView(QGraphicsView):
             bar.setValue(bar.value() + round(step))
 
     def wheelEvent(self, event):
-        self.zoom_by(1.2 if event.angleDelta().y() > 0 else 1 / 1.2, event.position().toPoint())
         event.accept()
+        turn = event.angleDelta().y()
+        if not self.wheel_steps or event.modifiers() & Qt.ControlModifier:
+            if turn:
+                self.zoom_by(1.2 if turn > 0 else 1 / 1.2, event.position().toPoint())
+        elif event.buttons() == Qt.NoButton and not self._draft:    # Não perde uma medida pela metade
+            # Um touchpad manda muitos passos pequenos: só troca a cada passo inteiro de roda
+            self._wheel = turn if turn * self._wheel < 0 else self._wheel + turn
+            steps = int(self._wheel / WHEEL_STEP)
+            if steps:
+                self._wheel -= steps * WHEEL_STEP
+                self.photo_stepped.emit(-steps)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -331,6 +346,8 @@ class PhotoView(QGraphicsView):
         if self.tool == SELECT:
             self.viewport().setCursor(Qt.OpenHandCursor)
         self.viewport().update()
+        if clicked and event.button() == Qt.RightButton:
+            self.menu_requested.emit(event.globalPosition().toPoint())
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape and self._draft:
