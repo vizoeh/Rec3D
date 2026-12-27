@@ -10,7 +10,30 @@ Na área **Imagens**, clique em **Alinhar automaticamente**. O programa calcula 
 - **Recortar a área comum** vem marcado. Sem o recorte, as bordas vazias ficam pretas e contam como área escura na porcentagem do modo voxel.
 - **Conferir:** menos de 30 regiões coincidiram com as fotos vizinhas. Olhe a prévia antes de aplicar.
 - **Não encaixou:** a foto fica na posição original (só é recortada junto com as outras).
-- Para desfazer, use **Voltar às originais**, que recarrega a pasta e também descarta os filtros.
+- **Corrigir diferenças de ampliação** vem ligado. Veja abaixo quando desligar.
+- **Ajustar à mão…** abre o ajuste da foto que está em ciano na prévia.
+- Para desfazer, use **Desfazer** (Ctrl+Z).
+
+### Corrigir a ampliação ou não
+O programa mede o tamanho de cada foto em relação à de referência. Se a diferença passa de 0,5%, a coluna **Ampliação** fica destacada e o texto abaixo da tabela diz o que muda.
+
+- **Ligado:** as fotos ficam todas com a ampliação da referência. É o certo quando o microscópio mudou de ampliação ou de foco, porque a escala do projeto é uma só.
+- **Desligado:** as fotos só são movidas e giradas. Nenhum objeto muda de tamanho, mas os detalhes de uma foto com ampliação diferente não coincidem com os das vizinhas, e o desencontro cresce do centro para a borda.
+- A escolha fica no projeto. A aba da imagem mostra a ampliação medida e avisa quando ela não foi corrigida.
+- Se a maioria das fotos aparece com ampliação diferente, a diferente é a referência. Confira se a escala foi tirada dela.
+
+O limite de 0,5% é uma escolha nossa, não vem de norma. No Maraging, bateria 4, as fotos tiradas com a mesma ampliação ficam a até 0,1% da referência.
+
+### Ajustar à mão
+Use em uma foto que não encaixou ou encaixou errado. O botão está na conferência do alinhamento, na aba da imagem e no menu **Ferramentas** (Ctrl+J). A foto escolhida aparece em ciano sobre a de comparação, em vermelho.
+
+- **Arrastar a foto:** com o mouse ou com as setas do teclado (1 px, ou 10 px com Shift). O botão direito move a visão.
+- **Marcar pontos iguais:** clique em um detalhe da foto vermelha e no mesmo detalhe da ciano. Um ponto move; com dois ou mais, a foto também gira e, com a correção ligada, muda de tamanho. O erro médio dos pontos aparece abaixo.
+- **X, Y, Rotação e Ampliação:** aceitam números.
+- **Encaixar a partir daqui:** o programa compara as duas fotos perto da posição atual e termina o encaixe. Serve para giros acima de 15°, que a busca automática não procura.
+- **Mover junto as fotos seguintes:** quando elas já estão alinhadas com esta.
+
+Cada alinhamento gravado interpola a foto de novo, e a foto fica um pouco mais suave. Prefira um ajuste só, feito antes de clicar em Aplicar.
 
 ### Escala
 O programa procura a barra gravada na foto e marca as pontas. Confira, digite o valor escrito nela e aplique. Se a barra não for localizada, clique nas duas pontas. Se ela foi cortada das imagens, use **Outra foto…** com uma foto da mesma ampliação e no tamanho original.
@@ -28,6 +51,8 @@ O programa pergunta se deve salvar ao fechar ou abrir outro projeto com mudança
 2. **Busca.** Cada foto é comparada com as 3 anteriores em todos os deslocamentos com pelo menos 35% de sobreposição e em rotações de até 15°.
 3. **Ajuste fino.** A foto é dividida em blocos, e cada um é encaixado com precisão menor que 1 px. Blocos que discordam da maioria são descartados.
 4. **Ajuste conjunto.** As posições de todas as fotos são calculadas juntas, para o erro não se acumular.
+
+Sem a correção de ampliação, só o passo 4 é refeito, com rotação e deslocamento. O peso de cada ponto é relativo ao erro do par, para a diferença de tamanho ficar repartida pela foto.
 
 O modelo tem deslocamento, rotação e ampliação. Ele não corrige distorções locais.
 
@@ -48,7 +73,29 @@ As indentações Vickers serviram só para **conferir**: depois de alinhar, o ce
 - **Maraging, bateria 3:** o erro de 15 px está na foto 00. A textura muda toda entre 00 e 01, e as indentações diminuem muito. O programa a marca como **Conferir**.
 - **Sílica:** a foto 2_0 tem outra ampliação e aparece como **Não encaixou**. A superfície é quase lisa, então aqui o alinhamento depende das indentações: sem elas, só 2 das 6 fotos se encaixam.
 
+### Com e sem a correção de ampliação
+
+`python benchmarks/benchmark_alignment.py PASTA 60`, com as 10 fotos do Maraging, bateria 4, no mesmo recorte e com o limiar 60 nas duas. O erro é a mediana das regiões em comum com as fotos vizinhas.
+
+| Foto | Ampliação medida | Erro com a correção | Erro sem ela |
+|---|---|---|---|
+| 00 (referência) | 100% | 0,8 px | 1,6 px |
+| 01 | 101,70% | 0,5 px | 9,8 px |
+| 02 a 09 | 99,90% a 100,01% | 0,4 a 0,9 px | 0,5 a 0,9 px |
+
+| Resultado | Com a correção | Sem ela |
+|---|---|---|
+| Porosidade | 0,677% | 0,679% |
+| Número de poros | 135 | 131 |
+| Volume médio de um poro | 1129 px³ | 1165 px³ |
+
+Aqui só 1 das 10 fotos é diferente, e a porosidade quase não muda. Nela, as áreas mudam 3,4%, e o desencontro na borda chega a 22 px.
+
+Com imagens sintéticas de movimento conhecido, o erro com a correção é menor que 1 px nos cantos. Um giro de 40°, fora da busca automática, também fica abaixo de 1 px com o ajuste à mão seguido de **Encaixar a partir daqui**.
+
 ## Benchmarks
+
+Correção de ampliação e ajuste à mão, com 10 fotos de 2048 x 1536 px: refazer sem a ampliação leva 0,06 s, **Encaixar a partir daqui** leva 0,29 s, e cada quadro ao arrastar a foto, cerca de 0,01 s.
 
 Mediana de 3 execuções, em máquina virtual de 4 núcleos sem placa de vídeo. Não há tempo anterior para comparar, porque as funções são novas.
 
@@ -78,5 +125,5 @@ O tempo do alinhamento cresce em proporção ao número de fotos. Para repetir: 
 
 ## Limitações
 
-- Rotações acima de 15° e fotos com ampliações muito diferentes não são alinhadas.
-- Não há ajuste manual para as fotos que não encaixam.
+- Rotações acima de 15° e fotos com ampliações muito diferentes não são alinhadas sozinhas. Use o ajuste à mão.
+- O ajuste à mão depende do olho de quem ajusta. Ele fica marcado como **Ajustada à mão** na aba da imagem.

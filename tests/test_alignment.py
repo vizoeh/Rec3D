@@ -148,3 +148,53 @@ def test_barra_encostada_no_escuro():
         photo[1475:1498, x:x + 2] = 0
     (x0, y0), (x1, y1) = find_scale_bar(photo)
     assert y0 == y1 and x1 - x0 == pytest.approx(171, abs=1.5)
+
+
+# Ampliação e ajuste manual
+
+def test_matriz_e_movimento_sao_inversos():
+    movement = (12.5, -7, 20, 1.05)
+    assert al.movement_of(al.matrix_of(movement, (WIDTH, HEIGHT)), (WIDTH, HEIGHT)) == pytest.approx(movement)
+
+
+def test_sem_correcao_de_ampliacao(stack):
+    folder, truth = stack
+    result = al.compute_alignment(folder)
+    assert result.zooms[2] == pytest.approx(1 / 1.015, abs=.001)
+    assert result.different_zooms() == [2]
+    fixed = al.without_zoom(result)
+    assert [fixed.movement(i)[3] for i in range(5)] == pytest.approx([1] * 5)
+    assert fixed.zooms == result.zooms
+    # As outras fotos não são puxadas pela que tem outro tamanho
+    for i in (0, 1, 3, 4):
+        assert corner_error(fixed.matrices[i], truth[i]) < 1.5
+    # O que sobra fica repartido: perto de zero no centro e no máximo o previsto na borda
+    corners = np.array([[0, 0], [WIDTH, 0], [0, HEIGHT], [WIDTH, HEIGHT], [WIDTH / 2, HEIGHT / 2]], float)
+    left = np.hypot(*(al._apply(fixed.matrices[2], corners) - al._apply(truth[2], corners)).T)
+    assert left[4] < 3 and 5 < left[:4].max() < result.leftover(2) + 3
+    assert fixed.errors[2] > result.errors[2]
+
+
+def test_encaixe_a_partir_de_uma_posicao_proxima(tmp_path):
+    """Um giro de 40 graus está fora da busca automática, e o ajuste à mão chega nele."""
+    truth = []
+    for i, move in enumerate(((0, 0, 0, 1), (20, -10, 40, 1.01))):
+        photo, back = photograph(sample(), move)
+        cv2.imwrite(str(tmp_path / f'{i}.png'), photo)
+        truth.append(back)
+    assert al.compute_alignment(tmp_path).failed
+    files, size = al.list_images(tmp_path), (WIDTH, HEIGHT)
+    dx, dy, angle, zoom = al.movement_of(truth[1], size)
+    near = al.matrix_of((dx + 9, dy - 8, angle + .5, 1), size)
+    matrix, regions = al.fit_from(*files, truth[0], near)
+    assert regions > 30 and corner_error(matrix, truth[1]) < 1
+    assert al.movement_of(al.fit_from(*files, truth[0], near, zoom=False)[0], size)[3] == pytest.approx(1)
+    assert al.fit_from(*files, truth[0], al.matrix_of((dx + 300, dy, angle, 1), size)) is None
+
+
+def test_encaixe_por_pontos():
+    matrix = al.matrix_of((30, -12, 8, 1.03), (WIDTH, HEIGHT))
+    points = np.array([[100, 80], [900, 200], [400, 700]], float)
+    np.testing.assert_allclose(al.fit_points(points, al._apply(matrix, points)), matrix, atol=1e-6)
+    rigid = al.fit_points(points, al._apply(matrix, points), zoom=False)
+    assert al.movement_of(rigid, (WIDTH, HEIGHT))[2:] == pytest.approx((8, 1))

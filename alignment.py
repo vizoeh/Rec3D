@@ -6,9 +6,12 @@ Alinhamento automático do stack: translação, rotação e pequenas diferenças
 2. O encaixe é refinado em blocos espalhados pela foto, com precisão menor que 1 px.
 3. As posições de todas as fotos são ajustadas juntas, para o erro não se acumular
    ao longo do stack.
+
+A correção de ampliação pode ser desligada: without_zoom() refaz o passo 3 sem mudar o tamanho
+de nenhuma foto.
 """
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import cv2
@@ -26,6 +29,9 @@ MAX_ANGLE = 14      # Maior rotação procurada entre duas fotos, em graus
 MIN_OVERLAP = 0.35  # Parte da foto que precisa aparecer nas duas
 MIN_CLARITY = 0.05  # Diferença mínima de correlação para o segundo melhor encaixe
 NEIGHBOURS = 3      # Cada foto é comparada com as 3 anteriores
+# Diferença de ampliação a partir da qual há aviso. No Maraging, bateria 4, as fotos tiradas com a
+# mesma ampliação ficam a até 0,1% da referência; a que é diferente, a 1,7%.
+ZOOM_LIMIT = 0.005
 
 
 class AlignmentCancelled(Exception):
@@ -41,6 +47,8 @@ class Alignment:
     matrices: list              # None quando a foto não pôde ser alinhada
     blocks: list                # Blocos em comum com as vizinhas, por foto
     errors: list                # Erro mediano desses blocos, em px
+    zooms: list = field(default_factory=list)       # Ampliação medida, aplicada ou não; None sem encaixe
+    links: dict = field(default_factory=dict, repr=False)       # Pontos em comum de cada par de fotos usado
 
     @property
     def failed(self):
@@ -48,10 +56,30 @@ class Alignment:
 
     def movement(self, i):
         """(dx, dy, graus, ampliação) aplicados à foto i, medidos no centro dela."""
-        matrix, (w, h) = self.matrices[i], self.size
-        centre = np.array([w / 2, h / 2])
-        dx, dy = matrix[:, :2] @ centre + matrix[:, 2] - centre
-        return dx, dy, np.degrees(np.arctan2(matrix[1, 0], matrix[0, 0])), np.hypot(matrix[0, 0], matrix[1, 0])
+        return movement_of(self.matrices[i], self.size)
+
+    def different_zooms(self):
+        """Posição das fotos com ampliação diferente da referência."""
+        return [i for i, zoom in enumerate(self.zooms) if zoom is not None and abs(zoom - 1) > ZOOM_LIMIT]
+
+    def leftover(self, i):
+        """Desencontro que sobra na borda da foto i se a ampliação não for corrigida, em px."""
+        return abs(self.zooms[i] - 1) * np.hypot(*self.size) / 2
+
+
+def movement_of(matrix, size):
+    """(dx, dy, graus, ampliação) de uma matriz 2x3, medidos no centro da foto."""
+    centre = np.array(size) / 2
+    dx, dy = _apply(matrix, centre) - centre
+    return dx, dy, np.degrees(np.arctan2(matrix[1, 0], matrix[0, 0])), np.hypot(matrix[0, 0], matrix[1, 0])
+
+
+def matrix_of(movement, size):
+    """O contrário de movement_of."""
+    dx, dy, angle, zoom = movement
+    centre, angle = np.array(size) / 2, np.radians(angle)
+    linear = zoom * np.array([[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]])
+    return np.column_stack([linear, centre + (dx, dy) - linear @ centre])
 
 
 def read_gray8(path):
@@ -268,12 +296,14 @@ def _match(others, b):
     return results
 
 
-def _fit(a, b):
-    """Rotação, translação e ampliação que melhor levam os pontos a para b (Umeyama)."""
+def _fit(a, b, zoom=True):
+    """Rotação, translação e, com zoom, ampliação que melhor levam os pontos a para b (Umeyama)."""
     ca, cb = a.mean(axis=0), b.mean(axis=0)
     # Pontos como números complexos: multiplicar por um número é girar e ampliar
     za, zb = (a - ca) @ (1, 1j), (b - cb) @ (1, 1j)
     factor = np.vdot(za, zb) / np.vdot(za, za).real
+    if not zoom:
+        factor /= abs(factor)
     linear = np.array([[factor.real, -factor.imag], [factor.imag, factor.real]])
     return np.column_stack([linear, cb - linear @ ca])
 
@@ -364,6 +394,90 @@ def _solve(count, reference, links, size):
     return matrices, used
 
 
+def _solve_rigid(matrices, reference, links, size):
+    """
+    Ajuste conjunto só com rotação e translação, a partir das posições com ampliação.
+
+    A diferença de tamanho não tem como sumir, só ser repartida. Por isso, o peso de cada ponto é
+    relativo ao erro do par: senão, uma parte da foto encaixaria bem à custa de todo o resto.
+    """
+    matrices = [None if m is None else matrix_of((*movement_of(m, size)[:3], 1), size) for m in matrices]
+    free = [i for i, m in enumerate(matrices) if m is not None and i != reference]
+    if not free:
+        return matrices
+    unit, column = max(size) / 2, {i: 3 * k for k, i in enumerate(free)}
+    middle = np.array(size) / 2
+    for _ in range(20):
+        blocks, targets = [], []
+        for (i, j), (points_i, points_j, _) in links.items():
+            moved = _apply(matrices[i], points_i), _apply(matrices[j], points_j)
+            error = np.hypot(*(moved[0] - moved[1]).T)
+            spread = max(1, np.median(error))
+            weight = 1 / np.hypot(spread, error)
+            rows = np.zeros((len(error), 2, 3 * len(free)))
+            for k, points, sign in ((i, moved[0], 1), (j, moved[1], -1)):
+                if k != reference:
+                    # Giro pequeno em torno do centro da imagem, e translação
+                    x, y = ((points - middle) / unit).T
+                    c = column[k]
+                    rows[:, 0, c], rows[:, 1, c] = -sign * y, sign * x
+                    rows[:, 0, c + 1] = rows[:, 1, c + 2] = sign
+            blocks.append((rows * weight[:, None, None]).reshape(-1, 3 * len(free)))
+            targets.append(((moved[1] - moved[0]) / unit * weight[:, None]).ravel())
+        solution = np.linalg.lstsq(np.vstack(blocks), np.concatenate(targets), rcond=None)[0]
+        for i in free:
+            turn, dx, dy = solution[column[i]:column[i] + 3]
+            linear = np.array([[np.cos(turn), -np.sin(turn)], [np.sin(turn), np.cos(turn)]])
+            step = np.column_stack([linear, middle - linear @ middle + np.array([dx, dy]) * unit])
+            matrices[i] = _compose(step, matrices[i])
+        if np.abs(solution).max() * unit < 1e-3:
+            break
+    return matrices
+
+
+def _errors(matrices, links):
+    """(blocos em comum com as vizinhas, erro mediano deles em px), por foto."""
+    blocks, errors = [0] * len(matrices), [0.0] * len(matrices)
+    for k in range(len(matrices)):
+        distances = [np.hypot(*(_apply(matrices[i], pi) - _apply(matrices[j], pj)).T)
+                     for (i, j), (pi, pj, _) in links.items() if k in (i, j)]
+        if distances:
+            blocks[k] = sum(map(len, distances))
+            errors[k] = float(np.median(np.concatenate(distances)))
+    return blocks, errors
+
+
+def without_zoom(alignment):
+    """O mesmo alinhamento sem mudar o tamanho das fotos. zooms continua com a ampliação medida."""
+    matrices = _solve_rigid(alignment.matrices, alignment.reference, alignment.links, alignment.size)
+    return replace(alignment, matrices=matrices, errors=_errors(matrices, alignment.links)[1])
+
+
+def fit_from(path_a, path_b, matrix_a, matrix_b, zoom=True):
+    """
+    Encaixa a foto b sobre a a, partindo de posições já próximas. Serve para o que a busca
+    automática não acha: giros grandes, pouca sobreposição ou textura que se repete.
+
+    Returns:
+        (matriz nova de b, regiões em comum), ou None se não há regiões suficientes
+    """
+    (size, _, fine_a), (_, _, fine_b) = _prepare(path_a), _prepare(path_b)
+    factor = FINE_SIZE / max(size)
+    shift = (factor - 1) / 2        # O centro do primeiro px é 0 nas duas escalas
+    start = _compose(_invert(matrix_a), matrix_b)
+    start[:, 2] = start[:, 2] * factor + shift - start[:, :2] @ (shift, shift)
+    points = _refine(fine_a, fine_b, start)
+    if points is None:
+        return None
+    points_a, points_b = ((p + 0.5) / factor - 0.5 for p in points)
+    return _compose(matrix_a, _fit(points_b, points_a, zoom)), len(points_a)
+
+
+def fit_points(points, targets, zoom=True):
+    """Matriz que leva dois ou mais pontos marcados em uma foto aos mesmos pontos na outra."""
+    return _fit(np.asarray(points, float), np.asarray(targets, float), zoom)
+
+
 def compute_alignment(folder, progress=None):
     """
     Calcula o alinhamento sem alterar nenhum arquivo.
@@ -409,14 +523,9 @@ def compute_alignment(folder, progress=None):
     reference = _largest_group(len(files), links)[0]
     matrices, used = _solve(len(files), reference, links, size)
 
-    blocks, errors = [0] * len(files), [0.0] * len(files)
-    for k in range(len(files)):
-        distances = [np.hypot(*(_apply(matrices[i], links[i, j][0]) - _apply(matrices[j], links[i, j][1])).T)
-                     for i, j in used if k in (i, j)]
-        if distances:
-            blocks[k] = sum(map(len, distances))
-            errors[k] = float(np.median(np.concatenate(distances)))
-    return Alignment(files, size, reference, matrices, blocks, errors)
+    links = {pair: links[pair] for pair in used}
+    zooms = [None if m is None else float(movement_of(m, size)[3]) for m in matrices]
+    return Alignment(files, size, reference, matrices, *_errors(matrices, links), zooms, links)
 
 
 def _warp(img, matrix, size):
