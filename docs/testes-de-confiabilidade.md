@@ -1,6 +1,15 @@
 # Testes de confiabilidade (dezembro de 2026)
 
-O Rec3D foi testado com materiais de resultado conhecido: formas com volume dado por fórmula, uma tomografia pública do NIST com 420 poros de tamanho conhecido e microscopias públicas com gabarito. Versão testada: a pasta `Rec3D-teste` de 26/12/2026, 21:20 (horário de Brasília), ainda sem commit. Às 22:05, com o alinhamento manual e a lista de tratamentos já incluídos, os testes rápidos, o estudo do alinhamento e o dos tratamentos foram repetidos e deram o mesmo resultado; o código que mede não tinha mudado. Tudo rodou no Linux, não no Windows.
+O Rec3D foi testado com materiais de resultado conhecido: formas com volume dado por fórmula, uma tomografia pública do NIST com 420 poros de tamanho conhecido e microscopias públicas com gabarito. Versão testada: a pasta `Rec3D-teste` de 26/12/2026, 21:20 (horário de Brasília), ainda sem commit. Às 22:05, com o alinhamento manual e a lista de tratamentos já incluídos, os testes rápidos, o estudo do alinhamento e o dos tratamentos foram repetidos e deram o mesmo resultado; o código que mede não tinha mudado. Tudo rodou no Linux, não no Windows. Os testes de trincas, falta de fusão e seccionamento completo são da versão de 26/12, 23:10, com a aba Relatório; nela, os testes rápidos foram repetidos e passaram.
+
+| Material | Origem |
+|---|---|
+| Formas exatas, trincas, falta de fusão, seccionamento completo, filtros e inclinação | **Simulado** por este projeto, com valor exato por fórmula ou por contagem fina |
+| Tomografia do NIST e núcleos celulares | **Simulado** por outros grupos e público, com gabarito |
+| Moedas | Foto **real** e pública, sem relação com seccionamento serial |
+| Movimentos do alinhamento | Fotos **reais** de metalografia do laboratório, movidas por software |
+
+Nenhum teste usa uma amostra real de porosidade conhecida: ainda não há uma.
 
 ## Conclusão
 
@@ -11,6 +20,8 @@ Para um artigo, estes são os limites que os testes sustentam:
 | Para confiar em | É preciso |
 |---|---|
 | Volume de cada poro, com erro típico perto de 10% | Pelo menos 23 px de diâmetro na foto e 5 fatias |
+| Volume de uma trinca | Pelo menos 3 px de abertura na foto |
+| Contagem de trincas | Abertura maior que o passo entre fotos × cosseno do ângulo com a foto |
 | Porosidade | Poros espalhados sem grandes grupos, e limiar no meio entre o tom do poro e o do metal |
 | Inclinação de poros ou grãos | Uma referência que não seja a própria textura, porque o alinhamento pode apagá-la |
 | Passos de polimento por Vickers | Passo de 3 μm ou mais, lendo as diagonais com erro de 1 px |
@@ -25,6 +36,66 @@ Para um artigo, estes são os limites que os testes sustentam:
 - **Arquivos exportados.** STL e TIFF, lidos por fora do programa, têm o volume medido.
 - **Indentações falsas.** Nenhuma em 200 amostras com poros arredondados. Com poros angulosos, veja abaixo.
 
+![Formas com volume conhecido](imagens-confiabilidade/3-formas-exatas.png)
+
+![Tomografia do NIST](imagens-confiabilidade/1-nist-poros.png)
+
+## Seccionamento completo, simulado
+
+Doze amostras de porosidade perto de 1,8%, com poros de gás, falta de fusão e trincas, passaram pelo processo inteiro: 15 fotos com passo médio de 2 μm e bem desigual, giros de até 3°, deslocamentos de até 50 px, luz e exposição diferentes em cada foto, desfoque, ruído e altura lida nas diagonais de duas indentações, com erro de 1 px. O programa corrigiu a luz, alinhou, excluiu as indentações e mediu, em Média central.
+
+![Das fotos ao volume](imagens-confiabilidade/11-seccionamento.png)
+
+Cada linha acrescenta uma dificuldade à anterior:
+
+| Situação | Erro médio na porosidade | Faixa |
+|---|---|---|
+| Fotos perfeitas | 0,0% | -0,4% a +0,2% |
+| + desfoque e ruído da câmera | -1,4% | -2,0% a -1,0% |
+| + luz desigual, sem corrigir | -1,7% | -2,5% a -1,2% |
+| + luz desigual, corrigida | -1,6% | -2,4% a -1,1% |
+| + fotos tortas, alinhadas | -2,8% | -4,2% a -2,2% |
+| + alturas lidas nas indentações | -2,9% | -4,4% a -2,1% |
+
+O erro é relativo: -2,9% leva 1,82% a 1,76%. O valor real ficou dentro do intervalo de 95% nas 12 amostras, e as 12 foram alinhadas.
+
+**O limiar é a escolha que mais pesa.** No processo completo, errá-lo em 20 tons para baixo leva o erro a -8,9%; 20 para cima, a +2,9%; 30 para baixo, a -12,2%.
+
+![Erro em cada etapa](imagens-confiabilidade/12-seccionamento-erro.png)
+
+O material é mais limpo que um real: não tem riscos, bordas arredondadas pelo polimento, manchas nem resina.
+
+## Trincas e falta de fusão, simuladas
+
+**Trincas.** Discos ondulados de 120 px de diâmetro, 12 de cada tipo, com uma foto a cada 4 px de altura, desfoque e ruído. Volume medido, em relação ao real:
+
+| Abertura na foto | Em pé (90°) | 60° | 30° | Deitada (0°) |
+|---|---|---|---|---|
+| 1 px | não achada | não achada | 59% | 99% |
+| 2 px | 86% | 92% | 97% | 97% |
+| 3 px | 96% | 97% | 97% | 98% |
+| 4 px ou mais | 97% ou mais | 98% | 98% | 99% ou mais |
+
+- **Trinca fina e em pé some.** Com 1 px de abertura, o desfoque a clareia, e ela não passa do limiar: nenhuma das 24 em pé ou a 60° foi achada.
+- **Trinca inclinada se parte.** O volume total fica certo, mas uma trinca de 2 px a 30° foi contada como 11 objetos. Entre duas fotos ela anda mais do que a própria largura, e os cortes não se tocam. Para contar uma só, a abertura precisa ser maior que **passo × cosseno do ângulo** entre a trinca e a foto. Com passo de 4 px a 30°, isso dá 3,5 px: com 3 px ela se partiu em 3; com 4 px, ficou inteira.
+
+![A mesma trinca com quatro aberturas](imagens-confiabilidade/8-trincas.png)
+
+![Volume e número de objetos](imagens-confiabilidade/9-trincas-abertura.png)
+
+**Falta de fusão.** Vazios achatados e ondulados, de contorno irregular e pontas finas, com até 16 px de espessura, 40 de cada tipo. Em 95% dos casos, o erro no volume foi de até:
+
+| Fatias que cortam o vazio | Em pé (90°) | 45° | Deitada (0°) |
+|---|---|---|---|
+| 3 | 20% | 22% | 6% |
+| 5 | 5% | 7% | 3% |
+| 10 | 2% | 2% | 1% |
+| 20 | 1% | 1% | menos de 1% |
+
+A 45° e com só 3 fatias, 80% deles foram contados como mais de um objeto; com 5, 25%; com 10, nenhum. Os vazios simulados não têm pó solto dentro, que é comum nos reais.
+
+![Falta de fusão com mais e mais fatias](imagens-confiabilidade/10-falta-de-fusao.png)
+
 ## O que não funcionou
 
 ### Limites da medição
@@ -35,6 +106,9 @@ Para um artigo, estes são os limites que os testes sustentam:
    | Erro mediano no volume | -56% | -38% | -22% | -9% | -5% | -2% |
 
    O programa não avisa disso: os poros parecem inteiros e com muitas fatias.
+
+   ![Erro por tamanho](imagens-confiabilidade/2-nist-erro-por-tamanho.png)
+
 2. **A tabela de erro por fatias é otimista para poros irregulares.** Ela veio de esferas. Em 215 objetos irregulares, o erro foi cerca do dobro:
 
    | Fatias | 2 | 3 | 4 | 5 |
@@ -44,10 +118,18 @@ Para um artigo, estes são os limites que os testes sustentam:
 
 3. **O intervalo de 95% falha com poros em grandes grupos.** Em 400 amostras de cada material, ele conteve o valor real em 89% a 95% das vezes nos casos comuns, mas só em 78% com grupos grandes. Dessas amostras, 40% foram marcadas como confiáveis, e nelas o acerto foi de 69%.
 4. **O alinhamento apaga a inclinação de um material todo inclinado.** Com tudo a 45° para o mesmo lado, como em grãos colunares, o resultado saiu reto (100% apagado, 5 de 5 amostras), mesmo com 4 indentações na foto. Um único poro inclinado entre outros sem direção foi preservado nas 3 amostras que o programa alinhou; nas outras 2, ele recusou fotos.
+
+   ![Material inclinado antes e depois](imagens-confiabilidade/4-alinhamento-inclinacao.png)
+
 5. **As pontas de uma tomografia viram poro.** No NIST, o borrão nas duas faces da peça elevou a porosidade de 0,92% para 1,37%. O programa marcou o resultado como não confiável. A solução é cortar as pontas antes de medir.
 6. **Objetos encostados contam como um só.** Em células com 20 núcleos por volume, o programa contou 19 quando estavam separadas e 6 quando estavam encostadas. O volume total saiu 9% a 11% maior que o gabarito, com um limiar automático (Otsu) escolhido no teste.
+
+   ![Núcleos separados e encostados](imagens-confiabilidade/6-celulas.png)
+
 7. **Poros angulosos podem ser tomados por indentação.** Aconteceu em 8 de 100 amostras com poros de 4 a 7 lados. A porosidade caiu 0,6% em média e 10,6% no pior caso.
 8. **Fundo desigual impede um limiar único.** Em uma foto real com 24 moedas, a contagem crua foi de 2 a 25 conforme o limiar. Com o fundo corrigido fora do programa, ficou em 24 ou 25 em quase toda a faixa útil. É um bom argumento para o filtro de iluminação.
+
+   ![Moedas com e sem o fundo corrigido](imagens-confiabilidade/5-moedas.png)
 
 ### Tratamentos mudam a porosidade
 Diferença para o valor real, em fotos com ruído e desfoque de 1 px. A primeira linha é a foto sem tratamento:
@@ -62,6 +144,8 @@ Diferença para o valor real, em fotos com ruído e desfoque de 1 px. A primeira
 | Reduzir a 50% | -30% | -8% | -1% |
 | Reduzir a 25% | -55% | -14% | -3% |
 | Alinhar, com ou sem ampliação de 1,6% | -23% | -6% | -1% |
+
+![Efeito da mediana](imagens-confiabilidade/7-filtros.png)
 
 - **Alinhar com ampliação não mudou a porosidade** neste teste. Desligar o zoom importa por outro motivo: decidir se uma diferença de tamanho entre fotos é real ou da câmera.
 - **Reduzir apaga poros da contagem.** O tamanho mínimo fica em 20 px mesmo com a foto menor: a 25%, sumiram 85% dos poros de 10 px.
@@ -78,7 +162,7 @@ A conta (diagonal ÷ 7) está certa. O erro vem da leitura. Com 0,585 μm/px e 1
 O Maraging da bateria 4 tem passos médios perto de 0,4 μm, se as alturas estiverem mesmo em μm. A altura total dele merece confiança; cada passo, pouca.
 
 ### Erros do programa
-**Os quatro foram corrigidos em 27/12/2026**, como descrito em `abrir-fotos.md`. Os testes que os reproduziam, em `tests/test_robustness.py`, continuam lá e agora passam.
+**Os quatro foram corrigidos em 26/12/2026**, como descrito em `abrir-fotos.md`. Os testes que os reproduziam, em `tests/test_robustness.py`, continuam lá e agora passam.
 
 | Problema | O que acontecia |
 |---|---|
@@ -90,13 +174,16 @@ O Maraging da bateria 4 tem passos médios perto de 0,4 μm, se as alturas estiv
 ## Como repetir
 
 ```
-python -m pytest tests/test_known_results.py tests/test_robustness.py
+python -m pytest tests/test_known_results.py tests/test_known_defects.py tests/test_robustness.py
 python benchmarks/reliability_study.py
+python benchmarks/defects_study.py
+python benchmarks/sectioning_study.py
 python benchmarks/public_data_study.py PASTA nist
 python benchmarks/public_data_study.py PASTA celulas
+python benchmarks/reliability_figures.py PASTA_NIST PASTA_CELULAS docs/imagens-confiabilidade
 ```
 
-- Os dois arquivos de teste têm 69 casos, e todos passam.
+- Os três arquivos de teste têm 78 casos, e todos passam.
 - A comparação com outros programas usa `scikit-image` e `tifffile`. Sem eles, esses testes são pulados.
 - O estudo do alinhamento usa as fotos da pasta indicada na variável `REC3D_FOTOS`. Foram 7 fotos: Maraging (baterias 3 e 4), H13, sílica e CuCrZr.
 - O estudo do NIST precisa de 16 GB de memória.
@@ -104,11 +191,12 @@ python benchmarks/public_data_study.py PASTA celulas
 ## O que estes testes não provam
 
 - O NIST e as células são **simulações** com gabarito, e a foto das moedas não é de seccionamento serial. Falta uma amostra real de porosidade conhecida, medida também por outro método, como Arquimedes.
-- Os poros simulados são, na maior parte, esferas. Trincas e falta de fusão são mais difíceis.
+- As trincas e a falta de fusão também são simuladas, com bordas nítidas e sem pó solto. As reais têm contraste pior.
 - Nada foi testado no Windows.
 
 ## Fontes dos dados
 
 - F.H. Kim, A.L. Pintar, J.-H.J. Scott e E.J. Garboczi, *Simulated X-ray computed tomography (XCT) and ground truth images of cylindrical sample with randomly distributed spherical pores*, NIST, 2023, https://doi.org/10.18434/mds2-2846. Licença: https://www.nist.gov/open/license.
 - Conjunto BBBC024v1: D. Svoboda, M. Kozubek e S. Stejskal, *Generation of Digital Phantoms of Cell Nuclei and Simulation of Image Formation in 3D Image Cytometry*, Cytometry Part A 75A, 494-509, 2009. Broad Bioimage Benchmark Collection, https://bbbc.broadinstitute.org/BBBC024, licença CC BY 3.0.
-- Foto das moedas: exemplo `coins` do scikit-image.
+- Foto das moedas: exemplo `coins` do scikit-image, https://scikit-image.org.
+- As figuras do NIST e dos núcleos foram feitas a partir desses dados: recortadas, sobrepostas e coloridas por este projeto.
