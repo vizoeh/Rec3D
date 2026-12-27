@@ -126,11 +126,15 @@ class ExportDialog(QDialog):
             if not manager.is_grayscale:
                 text = tr("As fotos estão coloridas. Use Escala de cinza, na área Imagens.")
             elif self.volume.voxel_inverted:
-                text = tr("Superfície do que está abaixo do limiar {threshold} (os poros), dentro dos cortes atuais. "
+                text = tr("Superfície do que está abaixo do limiar {threshold} (a parte escura), dentro dos cortes atuais. "
                           "O STL não guarda a unidade: os números estão em {unit}.", threshold=threshold, unit=self.unit)
             else:
                 text = tr("Superfície do que está acima do limiar {threshold}, dentro dos cortes atuais. O STL não guarda "
                           "a unidade: os números estão em {unit}.", threshold=threshold, unit=self.unit)
+            own = len(self.volume.own_layers())
+            if own and manager.is_grayscale:
+                text += " " + (tr("1 foto usa um limiar próprio.") if own == 1 else
+                               tr("{n} fotos usam um limiar próprio.", n=own))
         else:
             window = self.volume.plotter.window_size
             text = tr("{w} × {h} px, com a posição atual da câmera.",

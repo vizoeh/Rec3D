@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from exporting import (label_pages, pore_mesh, slice_pages, solid_mesh, uniform_slices, write_mesh,  # noqa: E402
                        write_tiff)
 from pores import Settings, analyse  # noqa: E402
+from voxel_processing import build_voxel_surface  # noqa: E402
 
 
 def timed(run, repeat=3):
@@ -45,6 +46,17 @@ def main():
     result, seconds = timed(lambda: analyse(volume, thickness, pixel, settings))
     print(f"{volume.shape[0]} fotos de {volume.shape[2]} x {volume.shape[1]} px, {len(result)} poros")
     rows = [("Medir", seconds)]
+    # Limiar próprio em todas as fotos: o pior caso
+    levels = np.full(len(volume), threshold) + np.arange(len(volume)) % 2
+    own = Settings(threshold=threshold, own=dict(enumerate(levels.tolist())))
+    rows.append(("Medir, limiar por foto", timed(lambda: analyse(volume, thickness, pixel, own))[1]))
+    split = Settings(threshold=threshold, split=0.7)
+    rows.append(("Medir e separar os encostados", timed(lambda: analyse(volume, thickness, pixel, split), 1)[1]))
+    light = Settings(band=(threshold, 255), split=0.7)     # O pior caso: quase toda a foto é uma fase
+    rows.append(("O mesmo, na fase clara", timed(lambda: analyse(volume, thickness, pixel, light), 1)[1]))
+    edges, box = np.arange(len(volume) + 1.0), ((0, len(volume)), (0, volume.shape[1]), (0, volume.shape[2]))
+    for name, level in (("Malha de voxels", threshold), ("Malha de voxels, limiar por foto", levels)):
+        rows.append((name, timed(lambda: build_voxel_surface(volume, edges, box, level, 2, merge=True))[1]))
     rows.append(("Resumo depois de ignorar um poro", timed(lambda: result.summary([1]))[1]))
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)

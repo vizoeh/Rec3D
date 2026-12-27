@@ -234,3 +234,24 @@ def test_confianca_cai_com_poucas_camadas():
     result = analyse(spheres(centres, 10, few, 400), few, (1, 1), Settings())
     levels = reliability(result, result.summary())
     assert levels['shape'] == POOR and levels['volume'] in (CAUTION, POOR)
+
+
+def test_limiar_proprio_de_uma_foto():
+    """Uma foto mais clara que as outras: com o limiar dela, o poro volta a ter o volume certo."""
+    volume = block()
+    volume[1:4, 10:20, 30:50] = 80
+    volume[2] += 50                                     # Poro em 130, material em 250
+    general = analyse(volume, np.ones(6), (1, 1), Settings(threshold=100))
+    assert general.pores['volume'].tolist() == [200, 200]           # Cortado em dois
+    settings = Settings(threshold=100, own={2: 160})
+    result = analyse(volume, np.ones(6), (1, 1), settings)
+    assert result.pores['volume'].tolist() == [600]
+    assert result.thresholds().tolist() == [100, 100, 160, 100, 100, 100]
+    # O teste do limiar varia cada foto em torno do valor dela
+    assert result.dark_fraction() == pytest.approx(result.summary()['porosity'])
+    assert result.dark_fraction(-25) == pytest.approx(200 / (60 * 80 * 6))
+    # O índice é o da foto, mesmo com parte das camadas fora do recorte
+    part = analyse(volume, np.ones(6), (1, 1), settings, ((2, 6), (0, 60), (0, 80)))
+    assert part.pores['volume'].tolist() == [400] and part.thresholds().tolist() == [160, 100, 100, 100]
+    bright = analyse(volume, np.ones(6), (1, 1), Settings(threshold=100, own={2: 160}, bright=True))
+    assert bright.dark_fraction() == pytest.approx(1 - result.dark_fraction())

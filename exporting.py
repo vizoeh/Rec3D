@@ -100,6 +100,7 @@ def solid_mesh(volume, thickness, pixel, box, threshold, resolution=1, max_faces
 
     Args:
         box: ((z0, z1), (y0, y1), (x0, x1)), z na unidade da espessura
+        threshold: um número, ou um por camada
 
     Returns:
         (malha, resolução usada em px) ou None se nada passa do limiar
