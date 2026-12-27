@@ -1,319 +1,198 @@
+"""Tratamentos aplicados a todas as fotos de uma pasta. Nenhum deles usa a interface."""
+from pathlib import Path
+
 import cv2
 import numpy as np
-from pathlib import Path
 from PIL import Image
+
+import photos
+from photos import VALID_EXTENSIONS, for_each, is_gray, list_photos, stack_bits, to_uint8  # noqa: F401
+
+
+def process_stack(stack_dir, operation, skip=None, progress=None):
+    """
+    Troca cada foto da pasta por operation(img). Retorna quantas foram trocadas.
+
+    A imagem chega com os canais e a profundidade de bits que já tem: uma em escala de
+    cinza continua com 1 canal, e uma de 16 bits, com 16.
+
+    Args:
+        operation: recebe a imagem e devolve a nova, sem alterar a original, ou None para
+            não trocar
+        skip: nome de um arquivo que não deve ser alterado
+        progress: função(feitas, total)
+    """
+    def process(path):
+        result = operation(photos.read(path))
+        if result is None:
+            return False
+        photos.write(path, result)
+        return True
+
+    return sum(for_each([f for f in list_photos(stack_dir) if f.name != skip], process, progress))
+
+
+def convert_to_8_bits(stack_dir, progress=None):
+    """Reduz a 8 bits as fotos de 10 a 16, com a mesma escala em todas, para não escurecer nem piscar."""
+    files = list_photos(stack_dir)
+    bits = stack_bits(files) if files else 8
+    process_stack(stack_dir, lambda img: None if img.dtype == np.uint8 else to_uint8(img, bits), progress=progress)
+
 
 ### Método de Operador Reinhard
 
-def get_dim(image_path):
-    """
-    Usa PIL para ler apenas o cabeçalho da imagem (rápido).
-    Retorna: (width, height)
-    """
-    try:
-        # O Image.open é "preguiçoso", não carrega a imagem na RAM
-        with Image.open(str(image_path)) as img:
-            return img.size # Retorna tupla (width, height)
-    except Exception as e:
-        print(f"Erro ao ler dimensões PIL: {e}")
-        return 0, 0
+def get_color_stats(img):
+    """Média e desvio padrão de cada canal: LAB nas coloridas, o próprio cinza nas demais."""
+    if img.ndim == 3:
+        img = cv2.cvtColor(img, cv2.COLOR_BGR2LAB)
+    mean, std = cv2.meanStdDev(img)
+    return mean.ravel(), std.ravel()
 
-def transfer_color_stats(source_img, target_img):
+def inside(img, box):
+    """A parte da foto dentro de box (x, y, largura, altura). A foto toda, se box é None ou fica fora dela."""
+    if box is None:
+        return img
+    x, y, w, h = box
+    part = img[y:y + h, x:x + w]
+    return part if part.size else img
+
+def transfer_color_stats(source_stats, target_img, box=None):
     """
-    CLAUDE Versão otimizada usando cv2.meanStdDev (2-3x mais rápido).
+    Ajusta média e desvio padrão de target_img para source_stats, obtido com
+    get_color_stats(referência). As duas precisam ter o mesmo número de canais.
+    box: a média e o desvio de target_img são medidos só nesta região.
+
+    O ajuste depende só do valor do pixel, então é calculado uma vez para os 256
+    valores possíveis de cada canal e aplicado como tabela.
     """
-    
-    src_lab = cv2.cvtColor(source_img, cv2.COLOR_BGR2LAB).astype("float32")
-    tgt_lab = cv2.cvtColor(target_img, cv2.COLOR_BGR2LAB).astype("float32")
-
-    # cv2.meanStdDev é MUITO mais rápido que .mean() e .std() separados
-    (l_s, a_s, b_s) = cv2.split(src_lab)
-    (l_t, a_t, b_t) = cv2.split(tgt_lab)
-
-    # Calcula ambos de uma vez
-    mean_s, std_s = cv2.meanStdDev(src_lab)
-    mean_t, std_t = cv2.meanStdDev(tgt_lab)
-
-    # Reshape para broadcasting
-    mean_s = mean_s.ravel()
-    std_s = std_s.ravel()
-    mean_t = mean_t.ravel()
-    std_t = std_t.ravel()
+    is_color = target_img.ndim == 3
+    target = cv2.cvtColor(target_img, cv2.COLOR_BGR2LAB) if is_color else target_img
+    mean_s, std_s = source_stats
+    mean_t, std_t = cv2.meanStdDev(inside(target, box))
 
     eps = 1e-5
-    
-    # Operação vetorizada (mais rápida)
-    for i, (canal_t, mean_s_i, std_s_i, mean_t_i, std_t_i) in enumerate(
-        zip([l_t, a_t, b_t], mean_s, std_s, mean_t, std_t)
-    ):
-        canal_t[:] = ((canal_t - mean_t_i) * (std_s_i / (std_t_i + eps))) + mean_s_i
+    values = np.arange(256)[:, None]
+    table = (values - mean_t.ravel()) * (std_s / (std_t.ravel() + eps)) + mean_s
+    table = np.clip(table, 0, 255).astype("uint8").reshape(256, 1, len(mean_s))
 
-    merged = cv2.merge([l_t, a_t, b_t])
-    merged = np.clip(merged, 0, 255).astype("uint8")
+    result = cv2.LUT(target, table)
+    return cv2.cvtColor(result, cv2.COLOR_LAB2BGR) if is_color else result
     
-    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
-    
-def run_stack_equalization(stack_path, reference_image_path):
+def run_stack_equalization(stack_path, reference_image_path, progress=None, box=None):
     """
-    Processa todas as imagens na pasta stack_path usando a referência.
-    Sobrescreve as imagens existentes na pasta Rec3D (já que são cópias).
+    Deixa média e contraste de todas as fotos da pasta iguais aos da referência.
+    O cálculo é feito em 8 bits: um stack de 12 ou 16 é convertido antes.
+    box: região (x, y, largura, altura) que conta no cálculo. O ajuste vale para a foto toda.
     """
     ref_path = Path(reference_image_path)
-    folder = Path(stack_path)
-    
-    ### Carrega a imagem de referência
-    ref_img = cv2.imread(str(ref_path))
-    
-    if ref_img is None:
-        raise ValueError(f"Não foi possível ler a referência: {ref_path}")
+    convert_to_8_bits(stack_path)
+    ref_img = inside(to_uint8(photos.read(ref_path)), box)
+    color, gray = ((ref_img, cv2.cvtColor(ref_img, cv2.COLOR_BGR2GRAY)) if ref_img.ndim == 3
+                   else (cv2.cvtColor(ref_img, cv2.COLOR_GRAY2BGR), ref_img))
 
-    valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-    
-    ### Iterar transfer_color_stats para cada imagem na pasta, menos a referência
-    # sorted é crucial para manter a ordem
-    files = sorted([f for f in folder.iterdir() if f.suffix.lower() in valid_extensions])
-    
-    count = 0
-    for file_path in files:
-        # Pula se for a própria imagem de referência
-        if file_path.name == ref_path.name:
-            continue
-            
-        # Lê a imagem alvo
-        tgt_img = cv2.imread(str(file_path))
-        
-        if tgt_img is not None:
-            # Processa
-            result_img = transfer_color_stats(ref_img, tgt_img)
-            
-            # Sobrescreve o arquivo
-            cv2.imwrite(str(file_path), result_img)
-            count += 1
-            
+    # Cada imagem é comparada com a referência no mesmo formato que ela (cor ou cinza)
+    ref_stats = {3: get_color_stats(color), 2: get_color_stats(gray)}
+    count = process_stack(stack_path, lambda img: transfer_color_stats(ref_stats[img.ndim], img, box),
+                          skip=ref_path.name, progress=progress)
     print(f"Equalização concluída: {count} imagens processadas.")
 
-def apply_downsampling(stack_dir, factor):
+def apply_downsampling(stack_dir, factor, progress=None):
     """
     Redimensiona todas as imagens da pasta.
     factor: 0.5 (50%), 0.25 (25%), etc.
     """
-    folder = Path(stack_dir)
-    valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-    files = sorted([f for f in folder.iterdir() if f.suffix.lower() in valid_extensions])
-    
-    count = 0
-    for file_path in files:
-        img = cv2.imread(str(file_path))
-        if img is not None:
-            # Calcula novas dimensões
-            new_width = int(img.shape[1] * factor)
-            new_height = int(img.shape[0] * factor)
-            dim = (new_width, new_height)
-            
-            # INTER_AREA é o melhor algoritmo para redução de tamanho (evita moiré)
-            resized = cv2.resize(img, dim, interpolation=cv2.INTER_AREA)
-            
-            # Sobrescreve o arquivo
-            cv2.imwrite(str(file_path), resized)
-            count += 1
-    return count
+    def downsample(img):
+        dim = tuple(max(1, int(side * factor)) for side in img.shape[1::-1])
+        # INTER_AREA é o melhor algoritmo para redução de tamanho (evita moiré)
+        return cv2.resize(img, dim, interpolation=cv2.INTER_AREA)
 
-def apply_blur(stack_dir, kernel_size):
+    return process_stack(stack_dir, downsample, progress=progress)
 
+def apply_blur(stack_dir, kernel_size, progress=None):
     """
     Aplica filtro de mediana para remover ruído (salt & pepper).
     kernel_size: Deve ser ímpar (3, 5, 7...)
     """
     if kernel_size % 2 == 0:
         kernel_size += 1 # Garante que seja ímpar
-        
-    folder = Path(stack_dir)
-    valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-    files = sorted([f for f in folder.iterdir() if f.suffix.lower() in valid_extensions])
-    
-    count = 0
-    for file_path in files:
-        img = cv2.imread(str(file_path))
-        if img is not None:
-            # Aplica o blur
-            blurred = cv2.medianBlur(img, kernel_size)
-            cv2.imwrite(str(file_path), blurred)
-            count += 1
-    return count
+    if kernel_size > 5:
+        convert_to_8_bits(stack_dir)    # O OpenCV só faz medianas maiores que 5 em 8 bits
 
-def crop_single_image(args):
-        file_path, x, y, w, h = args
-        img = cv2.imread(str(file_path), cv2.IMREAD_UNCHANGED)
-        
-        if img is not None:
-            img_h, img_w = img.shape[:2]
-            
-            if x >= img_w or y >= img_h:
-                return False
-            
-            x_end = min(x + w, img_w)
-            y_end = min(y + h, img_h)
-            
-            cropped_img = img[y:y_end, x:x_end]
-            
-            if cropped_img.size > 0:
-                cv2.imwrite(str(file_path), cropped_img)
-                return True
-        return False
+    return process_stack(stack_dir, lambda img: cv2.medianBlur(img, kernel_size), progress=progress)
 
-def apply_crop(stack_dir, x, y, w, h, num_workers=4):
+def apply_crop(stack_dir, x, y, w, h, progress=None):
     """
-    Versão paralela do apply_crop usando multiprocessing.
-    Até 4x mais rápido em CPUs multi-core.
+    Recorta todas as imagens da pasta na mesma região.
+    Imagens em que a região fica toda fora são mantidas como estão.
     """
-    from multiprocessing import Pool
-    
-    folder = Path(stack_dir)
-    valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-    files = sorted([f for f in folder.iterdir() if f.suffix.lower() in valid_extensions])
-    
-    # Cria lista de argumentos
-    args_list = [(f, x, y, w, h) for f in files]
-    
-    # Processa em paralelo
-    with Pool(processes=num_workers) as pool:
-        results = pool.map(crop_single_image, args_list)
-    
-    return sum(results)
+    def crop(img):
+        cropped = img[y:y + h, x:x + w]
+        return cropped if cropped.size > 0 else None
 
-def apply_inversion(stack_dir):
+    return process_stack(stack_dir, crop, progress=progress)
+
+def cut_photos(source_dir, target_dir, box, progress=None, only=None):
+    """
+    Grava em target_dir as fotos de source_dir recortadas em box (x, y, largura, altura).
+    As de source_dir não mudam. Foto em que a região fica toda fora vai inteira.
+    only: nomes das que devem ser gravadas, ou None para todas.
+    """
+    x, y, w, h = box
+
+    def cut(path):
+        img = photos.read(path)
+        cropped = img[y:y + h, x:x + w]
+        photos.write(Path(target_dir) / path.name, cropped if cropped.size > 0 else img)
+        return True
+
+    return sum(for_each([f for f in list_photos(source_dir) if only is None or f.name in only], cut, progress))
+
+def apply_inversion(stack_dir, progress=None):
     """
     Inverte as cores de todas as imagens (Negativo).
     Útil para transformar fundo branco em fundo preto (transparente no 3D).
     """
-    folder = Path(stack_dir)
-    valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-    files = sorted([f for f in folder.iterdir() if f.suffix.lower() in valid_extensions])
-    
-    count = 0
-    for file_path in files:
-        img = cv2.imread(str(file_path), cv2.IMREAD_UNCHANGED)
-        
-        if img is not None:
-            # bitwise_not funciona para uint8 e uint16
-            inverted = cv2.bitwise_not(img)
-            cv2.imwrite(str(file_path), inverted)
-            count += 1
-            
-    return count
+    files = list_photos(stack_dir)
+    # Em 12 bits, o branco é 4095, e não o maior valor do arquivo de 16
+    white = 2 ** stack_bits(files) - 1 if files else 255
+    return process_stack(stack_dir, lambda img: cv2.bitwise_not(img) if img.dtype == np.uint8
+                         else cv2.subtract(np.full_like(img, white), img), progress=progress)
 
-def get_statistics(stack_dir):
-    """
-    Retorna estatísticas básicas (média, desvio padrão) das imagens na pasta.
-    """
-    folder = Path(stack_dir)
-    valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-    files = sorted([f for f in folder.iterdir() if f.suffix.lower() in valid_extensions])
-    
-    files= sorted(f for f in folder.iterdir() if f.suffix.lower() in valid_extensions)
-    num_images = len(files)
+def describe_stack(files):
+    """Resumo das fotos, lido da primeira: (largura, altura, canais, bits, MB na memória)."""
+    shape, dtype = photos.info(files[0])
+    channels = shape[2] if len(shape) == 3 else 1
+    megabytes = np.prod(shape, dtype=float) * dtype.itemsize * len(files) / 2 ** 20
+    return shape[1], shape[0], channels, dtype.itemsize * 8, megabytes
 
-    if num_images == 0:
-        return None
-    
-    # Tamanho em Disco
-    total_size_bt = sum(f.stat().st_size for f in files)
-    total_size_kb = total_size_bt / (1024)
-    total_size_mb = total_size_bt / (1024*1024)
+def is_grayscale(files):
+    """True se todas as fotos têm 1 canal."""
+    return all(is_gray(file) for file in files)
 
-    # Metadados de Imagem
-    sample_img = cv2.imread(str(files[0]), cv2.IMREAD_UNCHANGED)
-    height, width = sample_img.shape[:2] # Altura e Largura    
-    channels = 1 if len(sample_img.shape) == 2 else sample_img.shape[2] # Canais de cor
-
-    # Bit depth (dtype)
-    dtype = sample_img.dtype
-    if dtype == "uint8":
-        bytes = 1
-        bit_depth = "8-bit"
-    elif dtype == "uint16":
-        bytes = 2
-        bit_depth = "16-bit"
-    else:
-        bytes = 4
-        bit_depth = str(dtype)
-
-    # Memória estimada
-    # W * H * Canais * Bytes  * Número de imagens 
-    raw_ram_bytes = width * height * channels * bytes * num_images
-    raw_ram_mb = raw_ram_bytes / (1024 * 1024)
-
-    # Voxel
-    total_voxels = width * height * num_images
-
-    # Formatando em HTML
-    info_text = (
-        f"<b>GEOMETRIA</b><br>"
-        f"  Dimensões: {width} x {height} px<br>"
-        f"  Fatias (Z): {num_images} imagens<br>"
-        f"  Total Estimado de Voxels (1px/img)s: {total_voxels:,} vx<br><br>" # A vírgula formata milhar (1,000,000)
-        
-        f"<b>ARQUIVO</b><br>"
-        f"  Disco Total: {total_size_mb:.2f} MB<br>"
-        f"  Espaço por Imagem: {(total_size_kb/num_images):.2f} KB<br>"
-        f"  Canais de cor: {channels}<br>"
-        f"  Profundidade: {bit_depth}<br><br>"
-        
-        f"<b>PERFORMANCE</b><br>"
-        f" RAM Estimada: <span style='color:blue'>{raw_ram_mb:.2f} MB</span><br>"
-        f"<i>(Tamanho descomprimido na memória)</i>"
-    )
-    return info_text
-    
-def apply_grayscale(stack_dir):
+def apply_grayscale(stack_dir, progress=None):
     """
     Converte todas as imagens para Escala de Cinza (1 canal).
     Reduz o tamanho em memória por 3.
     """
-    folder = Path(stack_dir)
-    valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-    files = sorted([f for f in folder.iterdir() if f.suffix.lower() in valid_extensions])
-    
-    count = 0
-    for file_path in files:
-        img = cv2.imread(str(file_path))
-        if img is not None:
-            # Converte BGR para GRAY
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            
-            # Sobrescreve o arquivo
-            cv2.imwrite(str(file_path), gray)
-            count += 1
-    return count
+    return process_stack(stack_dir, lambda img: cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else None,
+                         progress=progress)
 
 def generate_gif(stack_dir, output_path, duration_ms=100):
     """
     Gera um GIF animado a partir das imagens na pasta.
     duration: tempo entre frames em milissegundos.
     """
-    folder = Path(stack_dir)
-    valid_extensions = {".png", ".jpg", ".jpeg", ".bmp", ".tif"}
-    files = sorted([f for f in folder.iterdir() if f.suffix.lower() in valid_extensions])
-    
+    files = list_photos(stack_dir)
     if not files:
         print("Nenhuma imagem encontrada na pasta para gerar o GIF.")
         return False
 
+    bits = stack_bits(files)
     images = []
-    for file_path in files:
-        img = Image.open(file_path)
-        images.append(img)
-
-    if images:
-        images[0].save(
-            output_path,
-            format="GIF",
-            save_all=True,
-            append_images=images[1:],
-            duration=duration_ms,
-            loop=0
-        )
-        print(f"GIF salvo em: {output_path}")
-    else:
-        return False
+    for file in files:
+        img = to_uint8(photos.read(file), bits)
+        images.append(Image.fromarray(img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2RGB)))
+    images[0].save(output_path, format="GIF", save_all=True, append_images=images[1:],
+                   duration=duration_ms, loop=0)
+    print(f"GIF salvo em: {output_path}")
     return True
