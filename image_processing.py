@@ -131,10 +131,11 @@ def apply_crop(stack_dir, x, y, w, h, progress=None):
 
     return process_stack(stack_dir, crop, progress=progress)
 
-def cut_photos(source_dir, target_dir, box, progress=None):
+def cut_photos(source_dir, target_dir, box, progress=None, only=None):
     """
     Grava em target_dir as fotos de source_dir recortadas em box (x, y, largura, altura).
     As de source_dir não mudam. Foto em que a região fica toda fora vai inteira.
+    only: nomes das que devem ser gravadas, ou None para todas.
     """
     x, y, w, h = box
 
@@ -144,7 +145,7 @@ def cut_photos(source_dir, target_dir, box, progress=None):
         photos.write(Path(target_dir) / path.name, cropped if cropped.size > 0 else img)
         return True
 
-    return sum(for_each(list_photos(source_dir), cut, progress))
+    return sum(for_each([f for f in list_photos(source_dir) if only is None or f.name in only], cut, progress))
 
 def apply_inversion(stack_dir, progress=None):
     """
@@ -163,14 +164,6 @@ def describe_stack(files):
     channels = shape[2] if len(shape) == 3 else 1
     megabytes = np.prod(shape, dtype=float) * dtype.itemsize * len(files) / 2 ** 20
     return shape[1], shape[0], channels, dtype.itemsize * 8, megabytes
-
-def is_readable(file):
-    """False se o arquivo está danificado ou não é uma imagem, apesar da extensão."""
-    try:
-        with Image.open(file):
-            return True
-    except (OSError, ValueError):
-        return False
 
 def is_grayscale(files):
     """True se todas as fotos têm 1 canal."""
