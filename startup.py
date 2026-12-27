@@ -37,7 +37,9 @@ def startup():
             work_path / "image_stack",
             work_path / "temp",
             base_path / "assets",
-            work_path / "uncropped"     # Fotos inteiras, enquanto há um recorte
+            work_path / "uncropped",    # Fotos inteiras, enquanto há um recorte
+            work_path / "history",      # Fotos de antes de cada tratamento, para Desfazer
+            work_path / "untreated"     # Fotos sem as etapas de tratamento, enquanto há alguma
     ]
 
     ### Criação de diretórios em C:/user/Documents/Rec3D
@@ -54,7 +56,7 @@ def startup():
             print(f"Erro: {e}")
 
     ### Limpeza de diretórios
-    toClean = [folders[1],folders[3],folders[4],folders[6]] # backup, image_stack, temp, uncropped
+    toClean = [folders[1],folders[3],folders[4],folders[6],folders[7],folders[8]] # backup, image_stack, temp, uncropped, history, untreated
     for folder in toClean:
         clean_folder(folder)
     print('Pastas limpas.')
@@ -97,4 +99,4 @@ def startup():
 
 
 if __name__ == "__main__":
-    startup()
+    startup()

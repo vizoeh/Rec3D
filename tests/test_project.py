@@ -8,7 +8,7 @@ from project import ProjectError, load_project, save_project
 
 @pytest.fixture
 def folders(tmp_path):
-    result = [tmp_path / 'image_stack', tmp_path / 'backup', tmp_path / 'uncropped']
+    result = [tmp_path / 'image_stack', tmp_path / 'backup', tmp_path / 'uncropped', tmp_path / 'untreated']
     for folder in result:
         folder.mkdir()
         (folder / '00.png').write_bytes(folder.name.encode())

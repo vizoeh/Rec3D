@@ -19,7 +19,7 @@ class VoxelRequest:
     volume: np.ndarray      # (camadas, altura, largura)
     z_edges: np.ndarray
     box: tuple
-    threshold: int
+    threshold: int          # Ou um por camada
     resolution: int
     limit: int
 

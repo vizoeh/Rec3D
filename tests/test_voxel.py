@@ -145,3 +145,24 @@ def test_sem_a_biblioteca_usa_o_numpy(monkeypatch, tmp_path):
     monkeypatch.setattr(voxel_native, '_library', voxel_native._load())
     volume = random_volume()
     assert build_voxel_surface(volume, EDGES, full_box(volume), 128, merge=True) is not None
+
+
+@pytest.mark.parametrize('use_native', (True, False))
+def test_um_limiar_por_camada(monkeypatch, use_native):
+    """O mesmo que preparar cada camada à mão, com e sem o C++, inclusive em camadas salteadas."""
+    if not use_native:
+        monkeypatch.setattr(voxel_native, '_library', None)
+    rng = np.random.default_rng(3)
+    volume = rng.integers(0, 256, (5, 23, 31), np.uint8)
+    edges = np.array([0, 1, 3, 3, 4.5, 6])          # A terceira camada não tem espessura
+    thresholds = np.array([40, 128, 7, 0, 256])
+    solid = (volume >= thresholds[:, None, None]).astype(np.uint8)
+    for box in (full_box(volume, edges), ((0.5, 5), (2, 20), (3, 30))):
+        for resolution in (1, 3):
+            made = build_voxel_surface(volume, edges, box, thresholds, resolution)
+            expected = build_voxel_surface(solid, edges, box, 1, resolution)
+            assert np.array_equal(made[0], expected[0]) and made[2] == expected[2]
+        assert solid_fraction(volume, edges, box, thresholds) == pytest.approx(solid_fraction(solid, edges, box, 1))
+    same = np.full(5, 128)
+    assert np.array_equal(build_voxel_surface(volume, edges, full_box(volume, edges), same)[0],
+                          build_voxel_surface(volume, edges, full_box(volume, edges), 128)[0])

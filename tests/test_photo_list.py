@@ -1,4 +1,4 @@
-"""Ordem das fotos, fotos apagadas, roda do mouse, menu Preferências e cursor de mão, com a janela real."""
+"""Ordem das fotos, fotos apagadas, roda do mouse e cursor de mão, com a janela real."""
 import os
 import sys
 
@@ -98,7 +98,7 @@ def test_apagar_foto_e_trazer_de_volta(window, page, source, monkeypatch):
     monkeypatch.setattr(QMessageBox, 'question', lambda *args: QMessageBox.Yes)
     page.photo_actions['delete'].trigger()
     assert page.names() == ['00.png', '02.png'] and page.height_values() == [0, 25]
-    assert not any((folder / '01.png').exists() for folder in (page.stack_dir, page.backup_dir, page.uncropped_dir))
+    assert not any((folder / '01.png').exists() for folder in (page.stack_dir, page.backup_dir, page.uncropped_dir, page.untreated_dir))
     assert (source / '01.png').exists()         # A original não é tocada
     page.undo_crop()
     page.restoreBackup()
@@ -132,16 +132,10 @@ def test_clique_direito_abre_o_menu(window, page, app):
     page.photoMenu.close()
 
 
-def test_menu_preferencias(window):
-    assert [a.text() for a in window.preferencesMenu.actions()] == ["Modo escuro", "Idioma / Language"]
-    layout = window.fileButton.parentWidget().layout().itemAtPosition(0, 0).layout()
-    assert layout.indexOf(window.preferencesButton) == layout.indexOf(window.fileButton) + 1
-
-
 def test_cursor_de_mao(window, page):
     volume = window.page_volume
-    for widget in (window.fileButton, window.saveButton, page.alignButton, page.barUnit, page.imageList.viewport(),
-                   volume.invertCheck, volume.sliders['x'], window.fileMenu, window.start_page.newButton):
+    for widget in (window.menuBar(), window.saveButton, page.alignButton, page.barUnit, page.imageList.viewport(),
+                   volume.invertCheck, volume.sliders['x'], window.menus.file, window.start_page.newButton):
         assert widget.cursor().shape() == Qt.PointingHandCursor, widget
     assert page.uncropButton.cursor().shape() == Qt.ArrowCursor     # Desativado
     page.change_crop((10, 10, 300, 200))

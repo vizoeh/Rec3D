@@ -1,5 +1,5 @@
 """Peças dos painéis da direita, iguais nas áreas Imagens e Volume."""
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtWidgets import QDoubleSpinBox, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 import pointer
@@ -13,6 +13,15 @@ class PanelMixin:
         button.setToolTip(tip)
         button.setObjectName(name)
         pointer.make_clickable(button)
+        return button
+
+    def _trash_button(self, slot, tip):
+        """Botão vermelho de apagar. Quem usa pergunta antes de apagar."""
+        button = self._button("", slot, tip, 'trash')
+        button.setAccessibleName(tip)
+        button.setIcon(theme.trash_icon(theme.px(16)))
+        button.setIconSize(QSize(theme.px(16), theme.px(16)))
+        button.setFixedSize(theme.px(26), theme.px(26))
         return button
 
     def _section(self, column, title):

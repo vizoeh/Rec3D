@@ -129,7 +129,7 @@ def fill_work(window, source):
     page.downsample(0.5)
     page.run_grayscale()
     type_heights(page, '0.0', '1,5', '4.25')
-    page.combo_strategy.setCurrentIndex(1)
+    page.combo_strategy.setCurrentIndex(2)     # Diferente do padrão
     page.unitCombo.setCurrentIndex(page.unitCombo.findData('μm'))
     page.add_measurement(QPointF(10, 20), QPointF(110, 20))
     window.show_area(main.VOLUME)
@@ -228,7 +228,7 @@ def test_escala_de_cinza_sobrevive_a_tudo_ate_o_modo_voxel(window, source, monke
     open_folder(window, source)
     page.run_grayscale()
     page.imageList.setCurrentRow(0)
-    for step in (page.equalizationButton.click, page.run_blur, page.run_invert,
+    for step in (page.run_equalization, page.run_blur, page.run_invert,
                  page.alignButton.click, lambda: page.downsample(0.5), page.restoreBackup):
         step()
         assert is_gray()

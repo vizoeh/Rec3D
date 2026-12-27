@@ -1,6 +1,6 @@
 import cv2
 import numpy as np
-from scipy.interpolate import make_interp_spline
+from scipy.interpolate import PchipInterpolator
 
 import photos
 from photos import to_uint8
@@ -147,8 +147,8 @@ class VolumeManager:
         Args:
             mode (str): Modo de interpolação
                 - 'none': Sem interpolação (cada px mostra a sua camada)
-                - 'adaptive': Linear entre os centros das camadas - RECOMENDADO
-                - 'cubic': Spline cúbica - MAIS SUAVE
+                - 'adaptive': Linear entre os centros das camadas
+                - 'cubic': Cúbica monótona (PCHIP), sem mudança brusca nas fotos - RECOMENDADO
 
             Os dois modos de interpolação respeitam as espessuras irregulares.
         """
@@ -164,8 +164,8 @@ class VolumeManager:
         # Feedback visual
         descriptions = {
             'none': '⚡ Sem interpolação (mais rápido)',
-            'adaptive': '⭐ Linear (recomendado)',
-            'cubic': '🎨 Cúbico (mais suave)'
+            'adaptive': 'Linear',
+            'cubic': '⭐ Cúbica suave (recomendada)'
         }
         
         print(f"✓ Interpolação: {descriptions.get(mode, mode)}")
@@ -204,12 +204,13 @@ class VolumeManager:
 
     def _interpolate_cubic(self, raw, z):
         """
-        Interpolação por spline cúbica: uma única spline para todos os pixels.
-        Com menos de 4 camadas não há spline cúbica, então usa a linear.
+        Interpolação cúbica monótona (PCHIP): nunca sai da faixa de tons das duas fotos vizinhas.
+        Uma spline cúbica comum cria tons que não existem nas fotos, sobretudo nas pontas.
         """
         centers, layers = self._centers(raw)
-        if len(layers) < 4:
+        if len(layers) == 1:
             return self._interpolate_adaptive(raw, z)
 
-        result = make_interp_spline(centers, layers.astype(float), k=3)(z)
-        return np.rint(np.clip(result, 0, 255)).astype(np.uint8)
+        # Antes do primeiro centro e depois do último, mantém a camada da ponta
+        result = PchipInterpolator(centers, layers.astype(float))(np.clip(z, centers[0], centers[-1]))
+        return np.rint(result).astype(np.uint8)

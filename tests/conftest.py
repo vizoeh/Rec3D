@@ -15,3 +15,11 @@ def read_saved_files(monkeypatch):
     import photos
     imread = cv2.imread
     monkeypatch.setattr(cv2, 'imread', lambda *args: photos.flush() or imread(*args))
+
+
+@pytest.fixture(autouse=True)
+def name_order():
+    """A ordem das fotos vale para o programa todo: a escolhida em um teste não pode chegar ao seguinte."""
+    import photos
+    photos.set_order([])
+    yield

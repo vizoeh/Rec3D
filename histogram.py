@@ -12,7 +12,7 @@ SAMPLES = 4_000_000     # px lidos no máximo. Acima disso, usa um a cada N nos 
 
 def tone_histogram(volume, thicknesses, box):
     """
-    Fração do volume recortado em cada um dos 256 tons.
+    Fração do volume recortado em cada um dos 256 tons, por camada: (camadas, 256).
     Cada camada pesa conforme a sua espessura dentro do recorte.
     """
     (z0, z1), (y0, y1), (x0, x1) = box
@@ -20,9 +20,9 @@ def tone_histogram(volume, thicknesses, box):
     weights = np.clip(np.minimum(edges[1:], z1) - np.maximum(edges[:-1], z0), 0, None)
     layers = np.nonzero(weights)[0]
     step = max(1, int(np.ceil(np.sqrt(len(layers) * (y1 - y0) * (x1 - x0) / SAMPLES))))
-    total = np.zeros(256)
+    total = np.zeros((len(volume), 256))
     for i in layers:
-        total += weights[i] * np.bincount(volume[i, y0:y1:step, x0:x1:step].ravel(), minlength=256)
+        total[i] = weights[i] * np.bincount(volume[i, y0:y1:step, x0:x1:step].ravel(), minlength=256)
     return total / total.sum()
 
 
@@ -37,12 +37,14 @@ class Histogram(QWidget):
         self.setCursor(Qt.SizeHorCursor)
         self.setToolTip(tr("Quantidade de cada tom no recorte, do preto ao branco.\n"
                            "Arraste a linha para mudar o limiar."))
-        self.values = None
+        self.values = self.layers = None
+        self.own = {}               # Camadas que não seguem a linha: {índice: limiar}
         self.threshold = 128
         self.inverted = False       # Destaca os tons abaixo do limiar
 
-    def set_values(self, values):
-        self.values = values
+    def set_values(self, layers, own=None):
+        """layers: resultado de tone_histogram()."""
+        self.layers, self.values, self.own = layers, layers.sum(axis=0), own or {}
         self.update()
 
     def set_threshold(self, threshold, inverted=None):
@@ -52,8 +54,11 @@ class Histogram(QWidget):
         self.update()
 
     def fraction(self):
-        """Parte do volume com tom igual ou acima do limiar."""
-        return 0.0 if self.values is None else float(self.values[self.threshold:].sum())
+        """Parte do volume com tom igual ou acima do limiar da sua camada."""
+        if self.values is None:
+            return 0.0
+        return float(self.values[self.threshold:].sum() + sum(
+            self.layers[i, own:].sum() - self.layers[i, self.threshold:].sum() for i, own in self.own.items()))
 
     def paintEvent(self, _):
         c, painter = theme.current, QPainter(self)

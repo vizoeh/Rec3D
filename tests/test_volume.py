@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 from PIL import Image
-from scipy.interpolate import interp1d
+from scipy.interpolate import PchipInterpolator
 
 from depth_processing import calculate, thicknesses
 from volume_processing import VolumeManager, to_uint8
@@ -33,16 +33,31 @@ def test_linear_com_uma_camada():
 
 
 @pytest.mark.parametrize('shape', [(10, 7), (10, 7, 3)])
-def test_cubica_igual_a_uma_spline_por_coluna(shape):
+def test_cubica_igual_a_uma_curva_por_coluna(shape):
     raw = np.random.default_rng(0).integers(0, 256, shape).astype(np.uint8)
     vm = manager(range(10), [6, 6, 1, 2, 2, 2, 2, 4, 5, 2])
     pixels = np.arange(32) + 0.5
     centers = vm.z_cumulative - vm.z_thicknesses / 2
     columns = raw.reshape(10, -1)
     expected = np.stack([
-        interp1d(centers, c, kind='cubic', fill_value='extrapolate')(pixels) for c in columns.T
-    ], axis=1).clip(0, 255).reshape(-1, *shape[1:])
+        PchipInterpolator(centers, c)(pixels.clip(centers[0], centers[-1])) for c in columns.T
+    ], axis=1).reshape(-1, *shape[1:])
     np.testing.assert_allclose(vm._interpolate_cubic(raw, pixels), expected, atol=0.51)
+
+
+@pytest.mark.parametrize('count', [1, 2, 3, 10])
+def test_cubica_so_usa_tons_entre_os_das_fotos_vizinhas(count):
+    layers = [90, 200, 60, 250, 0, 0, 130, 120, 255, 10][:count]
+    vm = manager(layers, [30, 30, 6, 60, 30, 4, 50, 30, 8, 40][:count])
+    vm.set_interpolation('cubic')
+    rows = 500
+    profile = vm.get_side('x', 0, rows=rows)[:, 0].astype(int)
+    z = (np.arange(rows) + 0.5) * vm.total_z_height / rows
+    centers = vm.z_cumulative - vm.z_thicknesses / 2
+    after = np.searchsorted(centers, z)
+    near = np.array([layers[0], *layers, layers[-1]])       # Nas pontas, a própria foto
+    assert (profile >= np.minimum(near[after], near[after + 1])).all()
+    assert (profile <= np.maximum(near[after], near[after + 1])).all()
 
 
 def test_modo_antigo_zoom_vira_linear():

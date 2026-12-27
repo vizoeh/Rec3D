@@ -24,13 +24,16 @@ def solid_fraction(volume, z_edges, box, threshold):
 
     Sempre calculada em resolução total e ponderada pela espessura das camadas,
     para não depender da resolução escolhida para a visualização.
+    threshold: um número, ou um por camada do volume.
     """
     layers, edges, (y0, y1), (x0, x1) = _clip_layers(z_edges, box)
     thickness = np.diff(edges)
+    thresholds = np.broadcast_to(threshold, len(volume))[layers]
     if voxel_native.supports(volume):
-        counts = voxel_native.count_solid(volume, layers, (y0, y1), (x0, x1), threshold)
+        counts = voxel_native.count_solid(volume, layers, (y0, y1), (x0, x1), thresholds)
     else:
-        counts = np.array([np.count_nonzero(volume[i, y0:y1, x0:x1] >= threshold) for i in layers])
+        counts = np.array([np.count_nonzero(volume[i, y0:y1, x0:x1] >= t)
+                           for i, t in zip(layers, thresholds)])
     return float((counts * thickness).sum() / ((y1 - y0) * (x1 - x0) * thickness.sum()))
 
 
@@ -43,7 +46,7 @@ def build_voxel_surface(volume, z_edges, box, threshold, resolution=1, max_faces
         volume: array (camadas, altura, largura) em escala de cinza
         z_edges: fronteiras das camadas em px, com len(volume) + 1 valores
         box: ((z0, z1), (y0, y1), (x0, x1)) do recorte, em px
-        threshold: intensidade mínima para o pixel ser sólido
+        threshold: intensidade mínima para o pixel ser sólido; um número, ou um por camada do volume
         resolution: tamanho do voxel no plano da imagem, em px
         max_faces: se a malha passar disso, a resolução é reduzida até caber.
             Nenhum voxel é sorteado ou descartado.
@@ -58,6 +61,8 @@ def build_voxel_surface(volume, z_edges, box, threshold, resolution=1, max_faces
     layers, edges_z, (y0, y1), (x0, x1) = _clip_layers(z_edges, box)
     native = voxel_native.supports(volume)
     region = _pick(volume, layers)[:, y0:y1, x0:x1]
+    thresholds = np.broadcast_to(threshold, len(volume))[layers]
+    same = bool((thresholds == thresholds[0]).all())
 
     while True:
         ny, nx = (-(-size // resolution) for size in region.shape[1:])
@@ -67,12 +72,15 @@ def build_voxel_surface(volume, z_edges, box, threshold, resolution=1, max_faces
             np.minimum(x0 + resolution * np.arange(nx + 1), x1),
         )
         smallest = max(ny, nx) == 1     # Não há como reduzir mais
-        if native:
-            points = voxel_native.build_faces(volume, layers, y0, x0, edges, threshold, resolution, merge,
-                                              np.inf if smallest else max_faces)
+        limit = np.inf if smallest else max_faces
+        if native and same:
+            points = voxel_native.build_faces(volume, layers, y0, x0, edges, int(thresholds[0]), resolution, merge, limit)
         else:
-            points = _build_faces(region[:, ::resolution, ::resolution] >= threshold, edges,
-                                  np.inf if smallest else max_faces)
+            solid = region[:, ::resolution, ::resolution] >= thresholds[:, None, None]
+            if native:      # O C++ só conhece um limiar: recebe pronto o que é sólido
+                points = voxel_native.build_faces(solid.view(np.uint8), range(len(solid)), 0, 0, edges, 1, 1, merge, limit)
+            else:
+                points = _build_faces(solid, edges, limit)
         if not isinstance(points, int):
             break
         resolution += 1

@@ -2,18 +2,18 @@
 from pathlib import Path
 from types import SimpleNamespace
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QFontDatabase, QPalette, QPixmap
+from PySide6.QtCore import QPointF, Qt
+from PySide6.QtGui import QColor, QFontDatabase, QIcon, QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import QApplication
 
 LIGHT = SimpleNamespace(
     dark=False, surface='#ffffff', panel='#eceeed', frame='#dfe3e1', viewer='#d9dbdb',
     accent='#0b5563', accent_text='#0b5563', text='#1b2321', muted='#505a56',
-    line='#cfd5d2', border='#a9b1ae', warning='#a34a00', layer_a='#0b5563', layer_b='#3f8794')
+    line='#cfd5d2', border='#a9b1ae', warning='#a34a00', danger='#b3261e', layer_a='#0b5563', layer_b='#3f8794')
 DARK = SimpleNamespace(
     dark=True, surface='#2f3634', panel='#262c2a', frame='#1f2422', viewer='#191d1c',
     accent='#17697a', accent_text='#6fc3d4', text='#e6eae8', muted='#a9b4b0',
-    line='#39413e', border='#59645f', warning='#f2a55c', layer_a='#256c7a', layer_b='#3a93a4')
+    line='#39413e', border='#59645f', warning='#f2a55c', danger='#c2453c', layer_a='#256c7a', layer_b='#3a93a4')
 
 ASSETS = Path(__file__).parent / 'assets'
 
@@ -42,6 +42,23 @@ def logo(size):
     pixmap = pixmap.scaled(round(size * ratio), round(size * ratio), Qt.KeepAspectRatio, Qt.SmoothTransformation)
     pixmap.setDevicePixelRatio(ratio)
     return pixmap
+
+
+def trash_icon(size):
+    """Lixeira branca, para o botão vermelho de apagar."""
+    ratio = pixel_ratio()
+    pixmap = QPixmap(round(size * ratio), round(size * ratio))
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.scale(pixmap.width() / 16, pixmap.height() / 16)
+    painter.setPen(QPen(QColor('#ffffff'), 1.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+    for points in (((2.5, 4), (13.5, 4)), ((6, 4), (6, 2), (10, 2), (10, 4)), ((4, 4), (4.7, 14), (11.3, 14), (12, 4)),
+                   ((6.7, 6.8), (6.9, 11.3)), ((9.3, 6.8), (9.1, 11.3))):
+        painter.drawPolyline([QPointF(*p) for p in points])
+    painter.end()
+    pixmap.setDevicePixelRatio(ratio)
+    return QIcon(pixmap)
 
 
 def load_fonts():
@@ -75,8 +92,12 @@ def _stylesheet(c):
     QPushButton:hover, QToolButton:hover {{ border-color: {c.accent_text}; }}
     QPushButton:focus, QToolButton:focus {{ border: 1px solid {c.accent_text}; }}
     #panelBody QPushButton {{ padding-left: {px(6)}px; padding-right: {px(6)}px; }}
+    #panelBody QPushButton#step {{ text-align: left; }}
+    QPushButton::menu-indicator {{ image: none; }}
     QPushButton:pressed {{ background: {c.frame}; }}
     QPushButton:checked, QPushButton#primary {{ background: {c.accent}; border-color: {c.accent}; color: #ffffff; }}
+    QPushButton#trash, #panelBody QPushButton#trash {{ background: {c.danger}; border-color: {c.danger}; padding: 0; }}
+    QPushButton#trash:hover, QPushButton#trash:focus {{ border-color: {c.text}; }}
     QPushButton:disabled {{ color: {c.muted}; background: {c.panel}; border-color: {c.line}; }}
     QPushButton#primary:disabled {{ color: {c.muted}; background: {c.panel}; border-color: {c.line}; }}
     QCheckBox::indicator {{ width: {px(14)}px; height: {px(14)}px; border: 1px solid {c.border}; border-radius: {px(3)}px;
@@ -92,9 +113,13 @@ def _stylesheet(c):
     QLineEdit {{ background: {c.surface}; border: 1px solid {c.border}; border-radius: {radius}px; padding: {px(5)}px; }}
     QLineEdit:focus {{ border-color: {c.accent_text}; }}
     QAbstractSpinBox, QComboBox {{ min-height: {px(24)}px; }}
+    QMenuBar {{ background: {c.panel}; border-bottom: 1px solid {c.line}; padding: {px(1)}px {px(6)}px; }}
+    QMenuBar::item {{ padding: {px(5)}px {px(10)}px; background: transparent; }}
+    QMenuBar::item:selected {{ background: {c.accent}; color: #ffffff; }}
     QMenu {{ background: {c.surface}; border: 1px solid {c.border}; padding: {px(4)}px; }}
     QMenu::item {{ padding: {px(7)}px {px(26)}px {px(7)}px {px(14)}px; }}
     QMenu::item:selected {{ background: {c.accent}; color: #ffffff; }}
+    QMenu::item:disabled {{ color: {c.muted}; background: transparent; }}
     QMenu::separator {{ height: 1px; background: {c.line}; margin: {px(4)}px; }}
     QToolTip {{ background: {c.surface}; color: {c.text}; border: 1px solid {c.border}; padding: {px(4)}px; }}
     """

@@ -6,6 +6,7 @@ Arquivo de projeto do Rec3D (.rec3d).
     images/        fotos atuais, já processadas
     backup/        fotos de antes da redução, usadas por Desfazer redução
     uncropped/     fotos atuais sem o recorte, se houver um, para ele poder ser ajustado
+    untreated/     fotos sem as etapas de tratamento, se houver alguma, para elas poderem ser mudadas
 """
 import json
 import os
@@ -18,7 +19,7 @@ import photos
 from i18n import tr
 
 VERSION = 1
-FOLDERS = ('images', 'backup', 'uncropped')
+FOLDERS = ('images', 'backup', 'uncropped', 'untreated')
 # PNG e JPG já são comprimidos: comprimir de novo só deixaria o salvamento lento
 STORED = {'.png', '.jpg', '.jpeg'}
 
@@ -27,7 +28,7 @@ class ProjectError(Exception):
     """Erro com mensagem pronta para mostrar na tela."""
 
 
-def save_project(path, state, stack_dir, backup_dir, uncropped_dir):
+def save_project(path, state, stack_dir, backup_dir, uncropped_dir, untreated_dir):
     """Grava o projeto. O arquivo anterior só é substituído quando o novo está completo."""
     path = Path(path)
     photos.flush()
@@ -37,7 +38,7 @@ def save_project(path, state, stack_dir, backup_dir, uncropped_dir):
         with zipfile.ZipFile(temp, 'w', zipfile.ZIP_DEFLATED) as package:
             package.writestr('project.json', json.dumps(
                 {'version': VERSION, 'state': state}, ensure_ascii=False, indent=2))
-            for name, folder in zip(FOLDERS, (stack_dir, backup_dir, uncropped_dir)):
+            for name, folder in zip(FOLDERS, (stack_dir, backup_dir, uncropped_dir, untreated_dir)):
                 for file in sorted(f for f in Path(folder).iterdir() if f.is_file()):
                     method = zipfile.ZIP_STORED if file.suffix.lower() in STORED else zipfile.ZIP_DEFLATED
                     package.write(file, f'{name}/{file.name}', method)
@@ -47,12 +48,12 @@ def save_project(path, state, stack_dir, backup_dir, uncropped_dir):
         raise
 
 
-def load_project(path, stack_dir, backup_dir, uncropped_dir):
+def load_project(path, stack_dir, backup_dir, uncropped_dir, untreated_dir):
     """
     Substitui as fotos de trabalho pelas do projeto e devolve o estado salvo.
     O arquivo é lido e conferido por inteiro antes de qualquer foto atual ser apagada.
     """
-    targets = dict(zip(FOLDERS, map(Path, (stack_dir, backup_dir, uncropped_dir))))
+    targets = dict(zip(FOLDERS, map(Path, (stack_dir, backup_dir, uncropped_dir, untreated_dir))))
     with tempfile.TemporaryDirectory(dir=targets['images'].parent) as temp:
         for name in FOLDERS:
             (Path(temp) / name).mkdir()

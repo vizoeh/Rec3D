@@ -9,23 +9,31 @@ import pytest
 if sys.platform.startswith('linux') and not os.environ.get('DISPLAY'):
     pytest.skip('sem tela disponível', allow_module_level=True)
 
+from PySide6.QtCore import QPointF
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import (QAbstractButton, QComboBox, QDialog, QDoubleSpinBox, QGroupBox, QLabel,
+from PySide6.QtWidgets import (QAbstractButton, QComboBox, QDialog, QDoubleSpinBox, QFontComboBox, QGroupBox, QLabel,
                                QLineEdit, QMessageBox, QScrollArea, QSpinBox, QTableWidget, QWidget)
 
 import i18n
 import main
 import preferences
-from dialogs import AlignmentDialog, ScaleDialog
+from alignment_dialog import AlignmentDialog, ManualAlignmentDialog
+from dialogs import ScaleDialog
 from alignment import compute_alignment
 from export_dialog import ExportDialog
-from formula_dialog import FormulaDialog
-from height_formulas import VICKERS
+from formula_dialog import FunctionDialog
+from formula_heights import VICKERS
+from functions import Measure, Value
+from measure_dialog import MeasureDialog
+from treatment_dialog import TreatmentDialog
+from treatments import KINDS, new_step
+from value_dialog import ValueDialog
+from values_table import ValuesTable
 from language_menu import apply_language
 from test_window import CLOSED, app, open_folder, source, type_heights, window  # noqa: F401 (fixtures)
 
 # Nomes próprios, teclas e formatos, iguais em qualquer idioma
-SAME = {'Rec3D', 'fps', 'Ctrl', 'Shift', 'csv', 'CSV', 'stack', 'fotos'}
+SAME = {'Rec3D', 'fps', 'px²', 'Ctrl', 'Shift', 'csv', 'CSV', 'stack', 'fotos', 'Letter'}
 
 
 @pytest.fixture(autouse=True)
@@ -63,7 +71,7 @@ def texts(root):
             yield w.title()
         elif isinstance(w, QLineEdit) and not isinstance(w.parent(), (QSpinBox, QDoubleSpinBox)):
             yield w.placeholderText()
-        elif isinstance(w, QComboBox):
+        elif isinstance(w, QComboBox) and not isinstance(w, QFontComboBox):   # Nomes de letras não se traduzem
             yield from (w.itemText(i) for i in range(w.count()))
         elif isinstance(w, (QSpinBox, QDoubleSpinBox)):
             yield from (w.prefix(), w.suffix())
@@ -97,13 +105,22 @@ def test_nenhum_texto_da_tela_fica_sem_tr(window, source, tmp_path, switch):  # 
     assert not outside_tr(w, known)                       # Tela inicial, sem fotos
 
     open_folder(w, source)
-    known += [source.name, '.png']
+    known += [source.name, '.png', 'prof', 'Vickers:']
     assert not outside_tr(w, known)
     type_heights(w.page_images, '0', '5', '3')
     w.page_images.view.set_bar([])
-    w.page_images.set_formula(VICKERS)
-    assert not outside_tr(w, known + ['Vickers'])
-    w.page_images.set_formula(None)
+    w.page_images.choose_height(VICKERS)
+    w.page_images.put_value(Value('prof1', 'prof'))
+    w.page_images.add_measurement(QPointF(0, 0), QPointF(50, 0))
+    w.page_images.set_value('00.png', ('values', 'd1'), {'text': '70'})
+    w.page_images.imageList.setCurrentRow(0)
+    w.page_images.on_heights_changed()
+    assert not outside_tr(w, known)
+    for kind in ('blur', 'scratches', 'equalize'):
+        w.page_images.add_step(kind, reference='00.png')
+    w.page_images.switch_step(0, False, only='00.png')
+    assert not outside_tr(w, known)
+    w.page_images.set_height_function(None)
     w.show_area(main.VOLUME)
     assert not outside_tr(w, known)
     w.page_images.run_grayscale()
@@ -112,10 +129,17 @@ def test_nenhum_texto_da_tela_fica_sem_tr(window, source, tmp_path, switch):  # 
     w.open_pores()
     assert not outside_tr(w, known)
     w.set_pores_state()
+    w.show_area(main.REPORT)
+    assert not outside_tr(w, known)
 
     stack = w.page_images.stack_dir
-    for dialog in (ScaleDialog(stack), AlignmentDialog(compute_alignment(stack)),
-                   ExportDialog(w.page_volume, w.page_images, w), FormulaDialog([], None, 'μm', w)):
+    for dialog in (ScaleDialog(stack), AlignmentDialog(aligned := compute_alignment(stack)),
+                   ManualAlignmentDialog(aligned.files, aligned.matrices, 1, True, aligned.size),
+                   ExportDialog(w.page_volume, w.page_images, w), FunctionDialog(w.page_images), ValuesTable(w.page_images),
+                   MeasureDialog((), Measure('d1')), MeasureDialog(()),
+                   ValueDialog(w.page_images),
+                   *(TreatmentDialog(w.page_images, new_step(kind, reference='00.png'), 0, choose_photo=True)
+                     for kind in KINDS)):
         assert not outside_tr(dialog, known)
         dialog.done(QDialog.Rejected)
 
@@ -187,8 +211,15 @@ def test_textos_cabem_nos_paineis(code, window, source, switch):  # noqa: F811
     w = window if code == 'pt' else switch(code)
     open_folder(w, source)
     w.page_images.run_grayscale()
-    w.page_images.set_formula(VICKERS)
+    w.page_images.choose_height(VICKERS)
     w.page_images.switch_reference(True)
+    w.page_images.set_value('00.png', ('values', 'd1'), {'text': '70'})
+    w.page_images.set_value('00.png', ('new', 'd1'), {'text': '70'})
+    w.page_images.put_value(Value('profundidade_1', 'prof'))
+    w.page_images.add_measurement(QPointF(0, 0), QPointF(50, 0))
+    for kind in KINDS:
+        w.page_images.add_step(kind, reference='01.png')
+    w.page_images.change_steps([*w.page_images.steps, new_step('scratches', '00.png')])
     w.open_pores()
     for area in w.findChildren(QScrollArea):
         if area.maximumWidth() < 1000 or area.parent() is w.page_images.pages:

@@ -45,15 +45,15 @@ def _address(volume, layer, y, x):
     return volume.ctypes.data + int(layer) * volume.strides[0] + int(y) * volume.strides[1] + int(x)
 
 
-def count_solid(volume, layers, y_range, x_range, threshold):
-    """Pixels com valor >= threshold no recorte de cada camada."""
+def count_solid(volume, layers, y_range, x_range, thresholds):
+    """Pixels com valor >= threshold no recorte de cada camada. thresholds tem um valor por camada."""
     (y0, y1), (x0, x1) = y_range, x_range
 
-    def count(layer):
-        return _library.rec3d_count(_address(volume, layer, y0, x0), volume.strides[1], y1 - y0, x1 - x0, threshold)
+    def count(layer, threshold):
+        return _library.rec3d_count(_address(volume, layer, y0, x0), volume.strides[1], y1 - y0, x1 - x0, int(threshold))
 
     with ThreadPoolExecutor() as pool:      # O ctypes libera o Python durante a contagem
-        return np.array(list(pool.map(count, layers)))
+        return np.array(list(pool.map(count, layers, thresholds)))
 
 
 def build_faces(volume, layers, y0, x0, edges, threshold, resolution, merge, max_faces):

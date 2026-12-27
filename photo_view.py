@@ -77,7 +77,9 @@ class PhotoView(QGraphicsView):
 
     def set_photo(self, path):
         """Mostra outra foto. Mantém o zoom e a posição se ela tem o mesmo tamanho."""
-        pixmap = self._read(path)
+        self.set_pixmap(self._read(path))
+
+    def set_pixmap(self, pixmap):
         same_size = pixmap.size() == self.photo.pixmap().size()
         self.photo.setPixmap(pixmap)
         self._image = None

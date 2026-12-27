@@ -3,7 +3,8 @@ import json
 from pathlib import Path
 
 MAX_RECENT = 6
-DEFAULTS = {'dark': False, 'language': None, 'recent': []}     # language None: o do computador
+DEFAULTS = {'dark': False, 'language': None, 'recent': [], 'report': None}
+# language None: o do computador. report: o modelo de relatório dos projetos novos (report.template)
 
 
 def _file():
@@ -15,7 +16,8 @@ def load():
     try:
         saved = json.loads(_file().read_text(encoding='utf-8'))
         recent = [r for r in saved.get('recent', []) if isinstance(r, dict) and r.get('path')]
-        return {'dark': bool(saved.get('dark')), 'language': saved.get('language'), 'recent': recent}
+        return {'dark': bool(saved.get('dark')), 'language': saved.get('language'), 'recent': recent,
+                'report': saved['report'] if isinstance(saved.get('report'), dict) else None}
     except (OSError, ValueError, AttributeError, TypeError):
         return {**DEFAULTS, 'recent': []}
 

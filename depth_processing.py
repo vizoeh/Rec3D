@@ -1,5 +1,6 @@
 import csv
 import math
+import re
 import numpy as np
 
 def _read_text(filepath):
@@ -11,28 +12,63 @@ def _read_text(filepath):
     except UnicodeDecodeError:
         return data.decode('cp1252', errors='replace')
 
+class AmbiguousNumbers(ValueError):
+    """A vírgula separa as colunas e talvez também as casas decimais."""
+
+
+def _is_number(text):
+    try:
+        return math.isfinite(float(text.strip().replace(',', '.')))
+    except ValueError:
+        return False
+
+def _read_rows(filepath):
+    """
+    As linhas do CSV com pelo menos nome e valor.
+
+    Em 00.png,12,7 o 7 pode ser outra coluna ou a parte decimal. O cabeçalho decide: se ele só
+    tem nome e valor, a altura é 12,7. Sem um cabeçalho que explique, levanta AmbiguousNumbers.
+    """
+    text = _read_text(filepath)
+    delimiter = next((d for d in ';\t' if d in text), ',')
+    rows = [row for row in csv.reader(text.splitlines(), delimiter=delimiter) if len(row) >= 2]
+    if delimiter != ',' or not rows:
+        return rows
+    columns = 0 if _is_number(rows[0][1]) else len(rows[0])
+    for row in rows[1 if columns else 0:]:
+        while len(row) > 2 and not row[-1].strip():
+            row.pop()
+        if len(row) <= max(columns, 2) or not (re.fullmatch(r'\s*[+-]?\d+', row[1]) and re.fullmatch(r'\d+\s*', row[2])):
+            continue
+        if columns != 2 or len(row) != 3:
+            raise AmbiguousNumbers(",".join(row))
+        row[1:] = [f"{row[1]}.{row[2]}"]
+    return rows
+
+def is_ambiguous(filepath):
+    """True se load_csv_data não leu nada por não saber onde cada número termina."""
+    try:
+        _read_rows(filepath)
+    except AmbiguousNumbers:
+        return True
+    except Exception:
+        pass
+    return False
+
 def load_csv_data(filepath):
     """ 
     Lê um CSV e retorna um dicionário {filename: value}.
     Ignora erros de formatação e foca em ler linhas com pelo menos 2 colunas.
 
     Aceita colunas separadas por vírgula, ponto e vírgula ou tabulação. Nos dois últimos
-    casos, o número pode ter vírgula decimal, como o Excel em português salva.
+    casos, o número pode ter vírgula decimal, como o Excel em português salva. Com vírgula nas
+    duas funções, só lê se não há dúvida; veja is_ambiguous.
     """
     data = {}
     try:
-        text = _read_text(filepath)
-        delimiter = next((d for d in ';\t' if d in text), ',')
-        for row in csv.reader(text.splitlines(), delimiter=delimiter):
-            # Precisa ter pelo menos Nome e Valor
-            if len(row) >= 2:
-                try:
-                    # Tenta converter para float, se falhar ignora
-                    value = float(row[1].strip().replace(',', '.'))
-                except ValueError:
-                    continue
-                if math.isfinite(value):
-                    data[row[0].strip()] = value
+        for row in _read_rows(filepath):
+            if _is_number(row[1]):
+                data[row[0].strip()] = float(row[1].strip().replace(',', '.'))
     except Exception as e:
         print(f"Erro ao ler CSV: {e}")
     return data
@@ -51,6 +87,9 @@ def save_csv_data(filepath, data_list, header=("Arquivo", "Valor")):
     except Exception as e:
         print(f"Erro ao salvar CSV: {e}")
         return False
+
+# O modo com o menor erro de volume nas formas conhecidas: docs/testes-de-confiabilidade.md
+DEFAULT_STRATEGY = 'centerAvg'
 
 def thicknesses(positions, strategy, single=1.0):
     """

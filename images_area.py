@@ -8,24 +8,28 @@ from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QKeySequence
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QFrame,
                                QHBoxLayout, QLabel, QLineEdit, QMenu, QMessageBox,
-                               QScrollArea, QSlider, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
+                               QScrollArea, QSlider, QStackedWidget, QVBoxLayout, QWidget)
 
 import background
+import photo_import
 import photos
 import theme
 import workspace
-from alignment import AlignmentCancelled, apply_alignment, compute_alignment, list_images, read_gray8
-from depth_processing import calculate, load_csv_data, sampling, save_csv_data, thicknesses
-from dialogs import UNITS, AlignmentDialog, GifExportDialog, ScaleDialog
+from alignment import (ZOOM_LIMIT, Alignment, AlignmentCancelled, apply_alignment, common_area, compute_alignment, list_images,
+                       read_gray8)
+from alignment_dialog import MANUAL, STAY, AlignmentDialog, ManualAlignmentDialog
+from depth_processing import DEFAULT_STRATEGY, calculate, is_ambiguous, load_csv_data, sampling, save_csv_data, thicknesses
+from dialogs import UNITS, GifExportDialog, ScaleDialog
 from formatting import number, parse_height, significant
 from formula_heights import FormulaHeightsMixin
 from i18n import mark, tr
-from image_processing import (apply_blur, apply_downsampling, apply_grayscale, apply_inversion, cut_photos,
-                              describe_stack, is_grayscale, is_readable, run_stack_equalization)
+from image_processing import (apply_downsampling, apply_grayscale, cut_photos, describe_stack, inside, is_grayscale)
 from panel import PanelMixin
 from photo_view import CROP, MEASURE, SCALE, SELECT, PhotoView
 from scale import METERS
 from scale_bar import find_scale_bar
+from treatment_list import TreatmentListMixin
+from treatments import Recipe, apply_recipe, freeze_reference, scaled
 
 NEEDS_REVIEW = ("Conferir", "Não encaixou")
 
@@ -80,7 +84,9 @@ def translation(x, y):
     return np.array([[1, 0, x], [0, 1, y], [0, 0, 1]], float)
 
 
-class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
+class ImagesArea(FormulaHeightsMixin, TreatmentListMixin, PanelMixin, QWidget):
+    clear_folder, copy_photos = staticmethod(clear_folder), staticmethod(copy_photos)
+
     folder_opened = Signal(str)
     images_changed = Signal()               # As fotos ou a quantidade delas mudaram
     heights_changed = Signal()
@@ -96,6 +102,7 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.stack_dir = workspace.root() / "image_stack"
         self.backup_dir = workspace.root() / "backup"
         self.uncropped_dir = workspace.root() / "uncropped"
+        self.untreated_dir = workspace.root() / "untreated"
         self.temp_dir = workspace.root() / "temp"
         self.assets_dir = workspace.base() / "assets"
         self.layer_panel = layers
@@ -111,6 +118,9 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.crop = None
         self.backup_crop = None
 
+        self.init_treatments()
+        self.history = None     # undo.History da janela, se houver uma
+
         # Nomes na ordem escolhida, ou vazia quando a ordem é a dos nomes
         self.order = []
         photos.set_order([])
@@ -121,6 +131,7 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.frames = {}            # Matriz 3x3 que leva a foto original à atual
         self.backup_frames = {}
         self.alignment = {}         # Resultado do alinhamento de cada foto
+        self.correct_zoom = True    # Se o alinhamento iguala a ampliação das fotos: a última escolha
         self.backup_alignment = {}
 
         self.pixel = (1.0, 1.0, "px")
@@ -173,8 +184,8 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         group = QButtonGroup(self)
         for tool, text, tip in (
             (SELECT, tr("Mover"), tr("Arraste para mover a foto. A roda do mouse troca de foto, e Ctrl + roda dá zoom.")),
-            (MEASURE, tr("Medir"), tr("Arraste sobre a foto para medir uma distância.")),
             (SCALE, tr("Escala"), tr("Define o tamanho do pixel pela barra gravada na foto.")),
+            (MEASURE, tr("Medir"), tr("Arraste sobre a foto para medir uma distância.")),
             (CROP, tr("Recorte"), tr("Desenha a área que será mantida em todas as imagens. Depois, volte aqui para ajustar.")),
         ):
             button = self._button(text, lambda tool=tool: self.set_tool(tool), tip)
@@ -273,14 +284,16 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.stackTab = self._button(tr("Todas as imagens"), lambda: self.pages.setCurrentIndex(0))
         self.imageTab = self._button(tr("Imagem"), lambda: self.pages.setCurrentIndex(1))
         group = QButtonGroup(self)
-        for button in (self.stackTab, self.imageTab):
+        self.valuesTab = self._button(tr("Valores"), lambda: self.pages.setCurrentIndex(2),
+                                      tr("Resultados de funções nesta foto, com nome."))
+        for button in (self.stackTab, self.imageTab, self.valuesTab):
             button.setCheckable(True)
             group.addButton(button)
             row.addWidget(button, stretch=1)
         self.stackTab.setChecked(True)
         layout.addWidget(tabs)
 
-        for build in (self._build_stack_page, self._build_image_page):
+        for build in (self._build_stack_page, self._build_image_page, self.build_values_page):
             page = QWidget()
             page.setObjectName('panelBody')
             column = QVBoxLayout(page)
@@ -297,24 +310,19 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         return panel
 
     def _build_stack_page(self, column):
+        section = self._section(column, tr("Escala"))
+        self.scaleValue = self._value(section, tr("Tamanho do pixel"))
+        self.scaleButton = self._button(tr("Ler a barra da foto"), lambda: self.set_tool(SCALE))
+        section.addWidget(self.scaleButton)
+
         section = self._section(column, tr("Tratamento"))
         self.grayscaleButton = self._button(
             tr("Escala de cinza"), self.run_grayscale,
             tr("Converte todas as imagens para 1 canal. Ocupa 3 vezes menos memória e libera o modo voxel.\n"
             "Só Voltar às originais traz as cores de volta."))
-        self.invertButton = self._button(tr("Inverter cores"), self.run_invert, tr("Aplica o negativo em todas as imagens."))
-        self._row(section, self.grayscaleButton, self.invertButton, stretch=True)
-        self.equalizationButton = self._button(
-            tr("Equalizar"), self.run_equalization,
-            tr("Deixa o brilho e o contraste de todas parecidos com os da imagem selecionada na lista."))
-        section.addWidget(self.equalizationButton)
-        self.blurSpinbox = QSpinBox()
-        self.blurSpinbox.setRange(3, 11)
-        self.blurSpinbox.setSingleStep(2)
-        self.blurSpinbox.setSuffix(" px")
-        self.blurSpinbox.setToolTip(tr("Tamanho do filtro de mediana, que remove ruído."))
-        self.blurButton = self._button(tr("Aplicar"), self.run_blur)
-        self._row(section, tr("Desfoque"), self.blurSpinbox, self.blurButton)
+        section.addWidget(self.grayscaleButton)
+        self.stepBox, self.stepNote, self.addStepButton = self.build_step_list(section, single=False)
+        self.stepNote.linkActivated.connect(self.select_image)
         self.downsample_50Button = self._button("50%", lambda: self.downsample(0.5), tr("Reduz largura e altura à metade."))
         self.downsample_25Button = self._button("25%", lambda: self.downsample(0.25), tr("Reduz largura e altura a um quarto."))
         self._row(section, tr("Reduzir tamanho"), self.downsample_50Button, self.downsample_25Button)
@@ -341,11 +349,6 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.alignLabel = self._note(section)
         self.alignLabel.linkActivated.connect(self.select_image)
 
-        section = self._section(column, tr("Escala"))
-        self.scaleValue = self._value(section, tr("Tamanho do pixel"))
-        self.scaleButton = self._button(tr("Ler a barra da foto"), lambda: self.set_tool(SCALE))
-        section.addWidget(self.scaleButton)
-
         section = self._section(column, tr("Alturas"))
         self.build_formula_choice(section)
         self.uniformSpinbox = QDoubleSpinBox()
@@ -364,6 +367,7 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         for text, key in ((tr("Até a seguinte"), "troughNext"), (tr("Média central"), "centerAvg"),
                           (tr("Até a anterior"), "troughPrevious")):
             self.combo_strategy.addItem(text, key)
+        self.reset_strategy()
         self.combo_strategy.currentIndexChanged.connect(self.on_heights_changed)
         self._row(section, tr("Cada foto vai"), self.combo_strategy)
         self.unitCombo = QComboBox()
@@ -372,7 +376,7 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
             self.unitCombo.addItem(unit, unit)
         self.unitCombo.setToolTip(tr("Unidade dos valores digitados. Com ela e a escala da foto, o volume sai na\n"
                                      "proporção real e as medidas em Z também."))
-        self.unitCombo.currentIndexChanged.connect(self.on_heights_changed)
+        self.unitCombo.currentIndexChanged.connect(self.choose_unit)
         self._row(section, tr("Unidade"), self.unitCombo)
         self.heightsLabel = self._note(section)
 
@@ -388,16 +392,10 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.removedValue = self._value(section, tr("Diferença da anterior"))
         self.thicknessValue = self._value(section, tr("Espessura no volume"))
         self.heightNote = self._note(section, 'warning')
-        self.build_values_section(column)
+        self.build_measure_section(column)
 
-        section = self._section(column, tr("Medidas nesta foto"))
-        self.measureList = QVBoxLayout()
-        self.measureList.setSpacing(theme.px(5))
-        section.addLayout(self.measureList)
-        self.measureNote = self._note(section)
-        self.measureNote.setText(tr("Nenhuma medida. Use Medir e arraste sobre a foto."))
-        self.measureButton = self._button(tr("Medir na foto"), lambda: self.set_tool(MEASURE))
-        section.addWidget(self.measureButton)
+        section = self._section(column, tr("Tratamento desta imagem"))
+        self.photoStepBox, self.photoStepNote, self.addPhotoStepButton = self.build_step_list(section, single=True)
 
         section = self._section(column, tr("Alinhamento desta imagem"))
         self.alignNote = self._note(section)
@@ -408,6 +406,10 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.alignFields = [self._value(rows, text) for text in (
             tr("Situação"), tr("Deslocamento X e Y"), tr("Rotação"), tr("Ampliação"), tr("Regiões em comum"))]
         section.addWidget(self.alignValues)
+        self.adjustButton = self._button(
+            tr("Ajustar à mão…"), self.adjust_alignment,
+            tr("Move, gira ou encaixa por pontos esta foto sobre a anterior."))
+        section.addWidget(self.adjustButton)
 
     # Ordem das fotos e fotos apagadas
 
@@ -454,7 +456,7 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
     def set_order(self, names):
         """Guarda a ordem das fotos e a usa no programa todo: volume, alinhamento, GIF e exportações."""
         names = list(names)
-        self.order = [] if names == [f.name for f in sorted(map(Path, names))] else names
+        self.order = [] if names == sorted(names, key=photos.natural_key) else names
         photos.set_order(self.order)
 
     def move_current(self, target):
@@ -494,7 +496,7 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
             return
         answer = QMessageBox.question(self, tr("Apagar do projeto"), tr(
             "Apagar a imagem {name} deste projeto?\n\nO arquivo na sua pasta não é apagado. Para trazer a imagem de "
-            "volta, use Voltar às originais, que também descarta o tratamento.", name=name),
+            "volta, use Editar > Desfazer (Ctrl+Z).", name=name),
             QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel)
         if answer == QMessageBox.Yes:
             self.delete_photo(name)
@@ -507,17 +509,22 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.store_height()
         self.set_tool(SELECT)
 
+        steps = []
+
         def delete(progress):
+            steps.extend(freeze_reference(self.steps, name, self.recipe()))
             photos.flush()      # Uma gravação atrasada traria a foto de volta
-            for folder in (self.stack_dir, self.backup_dir, self.uncropped_dir):
+            for folder in (self.stack_dir, self.backup_dir, self.uncropped_dir, self.untreated_dir):
                 (folder / name).unlink(missing_ok=True)
 
         def finish():
-            for values in (self.frames, self.backup_frames, self.alignment, self.backup_alignment):
+            self.steps = steps
+            for values in (self.frames, self.backup_frames, self.alignment, self.backup_alignment, self.edges,
+                           self.backup_edges):
                 values.pop(name, None)
+            self.set_order(n for n in self.names() if n != name)
 
         if self.work(mark("Falha ao apagar a imagem"), delete, finish):
-            self.set_order(self.names())
             self.order_changed.emit()
             self.message.emit(tr("Imagem {name} apagada do projeto", name=Path(name).stem))
 
@@ -546,10 +553,16 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.imageTab.setChecked(True)
         self.pages.setCurrentIndex(1)
 
+    def reset_strategy(self):
+        """Volta ao modo de altura dos projetos novos. Os salvos trazem o seu em set_state."""
+        self.combo_strategy.blockSignals(True)
+        self.combo_strategy.setCurrentIndex(self.combo_strategy.findData(DEFAULT_STRATEGY))
+        self.combo_strategy.blockSignals(False)
+
     def open_folder(self, folder):
         """Começa outro trabalho com as fotos da pasta. Devolve False se não havia nenhuma."""
         folder = Path(folder)
-        if not folder.is_dir() or not any(is_readable(f) for f in list_images(folder)):
+        if not folder.is_dir() or not any(photo_import.is_readable(f) for f in list_images(folder)):
             QMessageBox.warning(self, tr("Novo projeto"), tr(
                 "Não há fotos nesta pasta:\n{folder}\n\nSão aceitos os formatos PNG, JPG, BMP e TIFF.", folder=folder))
             return False
@@ -557,10 +570,16 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         if self.selected_dir is None or Path(self.selected_dir) != folder:
             self.heightEdit.setProperty('name', None)   # O texto no campo é do trabalho anterior
             self.heights, self.measurements, self.photo_values = {}, {}, {}
+            self.values = [v for v in self.values if v.photo is None]
             self.set_order([])
+            self.reset_strategy()
             self.imageList.setCurrentRow(0)
         self.selected_dir = str(folder)
-        self.reload_originals()
+        history, self.history = self.history, None      # O trabalho anterior não precisa ser guardado
+        try:
+            self.reload_originals()
+        finally:
+            self.history = history
         self.set_tool(SELECT)
         self.folder_opened.emit(str(folder))
         return True
@@ -571,30 +590,34 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
             QMessageBox.warning(self, tr("Atenção"), tr("A pasta não existe mais:\n{folder}", folder=source))
             return
         self.set_tool(SELECT)
-        damaged = []
+        found = None
 
         def copy(progress):
+            nonlocal found
             photos.flush()      # Uma gravação atrasada cairia por cima das fotos originais
-            for folder in (self.stack_dir, self.backup_dir, self.uncropped_dir):
+            for folder in (self.stack_dir, self.backup_dir, self.uncropped_dir, self.untreated_dir):
                 clear_folder(folder)
-            files = list_images(source)
-            for i, file in enumerate(files, 1):
-                if is_readable(file):
-                    shutil.copy2(file, self.stack_dir / file.name)
-                else:
-                    damaged.append(file.name)
-                progress(i, len(files))
+            found = photo_import.copy_in(list_images(source), self.stack_dir, progress)
 
         def finish():
             self.set_resample(1.0)
             self.crop = self.backup_crop = None
             self.frames, self.alignment = {}, {}
             self.backup_frames, self.backup_alignment = {}, {}
+            self.init_edges_and_steps()
 
         self.work(mark("Falha ao copiar as fotos"), copy, finish)
-        if damaged:
-            QMessageBox.warning(self, tr("Atenção"), tr("Estas fotos não puderam ser lidas e ficaram de fora:\n{names}",
-                                                      names="\n".join(damaged)))
+        if found is None:
+            return
+        problems = list(found.notes)
+        if found.damaged:
+            problems.append(tr("Estas fotos não puderam ser lidas e ficaram de fora:\n{names}",
+                               names="\n".join(found.damaged)))
+        if problems:
+            QMessageBox.warning(self, tr("Atenção"), "\n\n".join(problems))
+        elif found.expanded:
+            name, count = next(iter(found.expanded.items()))
+            self.message.emit(tr("{name}: cada uma das {n} páginas virou uma imagem", name=name, n=count))
 
     def work(self, error_text, task, finish=None):
         """
@@ -606,8 +629,14 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         """
         QApplication.setOverrideCursor(Qt.WaitCursor)
         error = None
+        keep = self.history.prepare(error_text) if self.history else lambda: None
+
+        def keep_and_run(progress):
+            keep()
+            return task(progress)
+
         try:
-            background.run(task, self.window(), tr("Processando as imagens…"))
+            background.run(keep_and_run, self.window(), tr("Processando as imagens…"))
             if finish:
                 finish()
         except Exception as e:
@@ -615,6 +644,8 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         finally:
             try:
                 self.refresh_display()
+                if self.history:
+                    self.history.finished(error_text)
             finally:
                 QApplication.restoreOverrideCursor()
         if error is not None:
@@ -627,11 +658,12 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         files = self.files()
         self.layer_panel.set_images(files)
         has_images = bool(files)
-        for widget in (self.invertButton, self.equalizationButton, self.blurButton, self.downsample_50Button,
+        for widget in (self.addStepButton, self.addPhotoStepButton, self.downsample_50Button,
                        self.downsample_25Button, self.scaleButton, self.uniformButton, self.heightEdit,
-                       self.measureButton, self.overlayButton, *self.tool_buttons.values()):
+                       self.measureButton, self.typeButton, self.overlayButton, *self.tool_buttons.values()):
             widget.setEnabled(has_images)
         self.alignButton.setEnabled(len(files) > 1)
+        self.adjustButton.setEnabled(len(files) > 1)
         self.reloadButton.setEnabled(has_images and bool(self.selected_dir) and Path(self.selected_dir).is_dir())
         self.uncropButton.setEnabled(has_images and self.crop is not None)
         self.restoreButton.setEnabled(has_images and any(self.backup_dir.iterdir()))
@@ -663,56 +695,54 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         height, width = photos.info(list_images(self.treated_dir())[0])[0][:2]
         return width, height
 
-    def treat(self, error_text, operation, finish=None):
-        """Roda operation(pasta, progress) nas fotos inteiras e refaz o recorte."""
-        folder, crop = self.treated_dir(), self.crop
+    def run_grayscale(self):
+        folder, base, crop = self.treated_dir(), self.base_dir(), self.crop
 
-        def task(progress):
-            operation(folder, progress)
+        def convert(progress):
+            apply_grayscale(base, progress)
+            # O backup também, para Desfazer redução não trazer as cores de volta
+            apply_grayscale(self.backup_dir)
+            if self.steps:
+                apply_recipe(self.recipe(), folder)
             if crop:
                 cut_photos(folder, self.stack_dir, crop)
 
-        return self.work(error_text, task, finish)
-
-    def run_grayscale(self):
-        def convert(folder, progress):
-            apply_grayscale(folder, progress)
-            # O backup também, para Desfazer redução não trazer as cores de volta
-            apply_grayscale(self.backup_dir)
-        self.treat(mark("Falha ao converter"), convert)
+        self.work(mark("Falha ao converter"), convert)
 
     def run_invert(self):
-        self.treat(mark("Falha ao inverter as cores"), apply_inversion)
+        self.add_step('invert')
 
     def run_equalization(self):
-        # O que foi cortado, como a barra de escala, não entra na conta
-        name, crop = self.current_name(), self.crop
-        self.treat(mark("Falha ao equalizar"),
-                   lambda folder, progress: run_stack_equalization(folder, folder / name, progress, crop))
+        self.add_step('equalize', reference=self.current_name())
 
-    def run_blur(self):
-        size = self.blurSpinbox.value()
-        self.treat(mark("Falha ao aplicar o desfoque"), lambda folder, progress: apply_blur(folder, size, progress))
+    def run_blur(self, size=3):
+        self.add_step('blur', size=size)
 
     def protect_backup(self):
         """Guarda as fotos de antes da primeira redução. Devolve True se guardou."""
         if any(self.backup_dir.iterdir()):
             return False
-        copy_photos(self.treated_dir(), self.backup_dir)
+        copy_photos(self.base_dir(), self.backup_dir)
         return True
 
     def downsample(self, factor):
         self.set_tool(SELECT)       # Um recorte por aplicar ficaria no tamanho antigo
-        saved, folder, old, new = [], self.treated_dir(), self.crop, None
+        saved, folder, base, old, new = [], self.treated_dir(), self.base_dir(), self.crop, None
         if old:
             limits = [max(1, int(side * factor)) for side in self.full_size()]
             x0, y0 = (min(round(v * factor), limit - 1) for v, limit in zip(old[:2], limits))
             x1, y1 = (min(round((v + size) * factor), limit) for v, size, limit in zip(old[:2], old[2:], limits))
             new = (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
 
+        steps = scaled(self.steps, factor)
+        edges = {name: [[[x * factor, y * factor] for x, y in polygon] for polygon in polygons]
+                 for name, polygons in self.edges.items()}
+
         def reduce(progress):
             saved.append(self.protect_backup())
-            apply_downsampling(folder, factor, progress)
+            apply_downsampling(base, factor, progress)
+            if steps:
+                apply_recipe(Recipe(steps, base, new, edges), folder)
             if new:
                 cut_photos(folder, self.stack_dir, new)
 
@@ -722,6 +752,8 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
                 self.backup_resample = self.resample
                 self.backup_frames = dict(self.frames)
                 self.backup_alignment = dict(self.alignment)
+                self.backup_steps, self.backup_edges = self.steps, self.edges
+            self.steps, self.edges = steps, edges
             self.crop = new
             before, after = (box[:2] if box else (0, 0) for box in (old, new))
             self.move_frames(translation(-after[0], -after[1]) @ np.diag([factor, factor, 1.0]) @ translation(*before))
@@ -734,17 +766,26 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
     def restoreBackup(self):
         self.set_tool(SELECT)
 
+        steps, crop = self.backup_steps, self.backup_crop
+
         def restore(progress):
-            if self.backup_crop:
-                copy_photos(self.backup_dir, self.uncropped_dir, progress)
-                cut_photos(self.uncropped_dir, self.stack_dir, self.backup_crop)
+            folder = self.uncropped_dir if crop else self.stack_dir
+            copy_photos(self.backup_dir, folder, progress)
+            if steps:
+                copy_photos(self.backup_dir, self.untreated_dir)
+                apply_recipe(Recipe(steps, self.untreated_dir, crop, self.backup_edges), folder)
             else:
-                copy_photos(self.backup_dir, self.stack_dir, progress)
+                clear_folder(self.untreated_dir)
+            if crop:
+                cut_photos(folder, self.stack_dir, crop)
+            else:
                 clear_folder(self.uncropped_dir)
             clear_folder(self.backup_dir)
 
         def finish():
-            self.crop, self.backup_crop = self.backup_crop, None
+            self.crop, self.backup_crop = crop, None
+            self.steps, self.backup_steps = steps, []
+            self.edges, self.backup_edges = self.backup_edges, {}
             self.frames, self.alignment = self.backup_frames, self.backup_alignment
             self.backup_frames, self.backup_alignment = {}, {}
             self.set_resample(self.backup_resample)
@@ -777,43 +818,121 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
             QMessageBox.warning(self, tr("Alinhar Imagens"), tr("Não foi possível alinhar:\n{error}", error=e))
             return
 
-        dialog = AlignmentDialog(alignment, self)
+        dialog = AlignmentDialog(alignment, self, self.correct_zoom)
         if dialog.exec() != QDialog.Accepted:
             return
+        self.apply_matrices(dialog.alignment, [dialog.status(i) for i in range(len(alignment.files))],
+                            dialog.selected_crop(), dialog.zoomCheck.isChecked())
+
+    def adjust_alignment(self):
+        """Ajuste à mão da foto na tela, sem refazer o alinhamento das outras."""
+        files, name = self.files(), self.current_name()
+        if len(files) < 2:
+            return
+        sizes = {photos.info(f)[0][1::-1] for f in files}
+        if len(sizes) > 1:
+            QMessageBox.warning(self, tr("Alinhar Imagens"), tr("As imagens têm tamanhos diferentes: {sizes}", sizes=", ".join(
+                f"{w} x {h}" for w, h in sorted(sizes))))
+            return
+        size, count = sizes.pop(), len(files)
+        dialog = ManualAlignmentDialog(files, [STAY] * count, self.names().index(name), self.correct_zoom, size, self,
+                                       choose_crop=True)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        changed = {i: m for i, m in dialog.result_matrices().items() if not np.allclose(m, STAY, atol=1e-6)}
+        if not changed:
+            return
+        alignment = Alignment(files, size, 0, [changed.get(i, STAY) for i in range(count)], [0] * count, [0.0] * count)
+        self.apply_matrices(alignment, [MANUAL if i == dialog.index else None for i in range(count)],
+                            self.common_part(alignment) if dialog.cropCheck.isChecked() else None,
+                            dialog.zoomCheck.isChecked())
+
+    def common_part(self, alignment):
+        """
+        Área comum em px das fotos na tela. Se elas estão recortadas, conta com o que há fora do
+        recorte: ele só diminui onde a foto inteira não alcança mais.
+        """
+        area = common_area(self.whole_alignment(alignment))
+        if area is None or not self.crop:
+            return area
+        cut, area = QRectF(*self.crop), QRectF(*area)
+        both = cut.intersected(area)
+        if both.isEmpty():
+            return None
+        both.translate(-cut.topLeft())
+        return tuple(int(v) for v in both.getRect())
+
+    def whole_alignment(self, alignment):
+        """Calculado na parte recortada e aplicado nas fotos inteiras, que têm outra origem."""
+        base, shift = self.base_dir(), translation(*(self.crop[:2] if self.crop else (0, 0)))
+        return dataclasses.replace(
+            alignment, files=[base / f.name for f in alignment.files], size=self.full_size(),
+            matrices=[None if m is None else m if np.array_equal(m, STAY) else
+                      (shift @ np.vstack([m, [0, 0, 1]]) @ np.linalg.inv(shift))[:2] for m in alignment.matrices])
+
+    def apply_matrices(self, alignment, statuses, area, zoom):
+        """
+        Leva as fotos para as posições de alignment. area: o recorte, em px das fotos na tela, ou None.
+        statuses: a situação de cada foto; None continua como estava.
+        """
         self.set_tool(SELECT)
-        # Calculado na parte recortada e aplicado nas fotos inteiras, que têm outra origem
-        folder, old, area = self.treated_dir(), self.crop, dialog.selected_crop()
+        folder, base, old = self.treated_dir(), self.base_dir(), self.crop
         x, y = old[:2] if old else (0, 0)
         new = (x + area[0], y + area[1], *area[2:]) if area else old
-        shift = translation(x, y)
-        whole = dataclasses.replace(
-            alignment, files=[folder / f.name for f in alignment.files], size=self.full_size(),
-            matrices=[None if m is None else (shift @ np.vstack([m, [0, 0, 1]]) @ np.linalg.inv(shift))[:2]
-                      for m in alignment.matrices])
+        whole = self.whole_alignment(alignment)
+        edges = self.aligned_edges(whole)
 
         def align(progress):
             apply_alignment(whole, progress=progress)
+            if self.steps:
+                apply_recipe(Recipe(self.steps, base, new, edges), folder)
             if new and not old:
                 copy_photos(self.stack_dir, self.uncropped_dir)
             if new:
                 cut_photos(self.uncropped_dir, self.stack_dir, new)
 
         def finish():
-            self.record_alignment(alignment, [dialog.status(i) for i in range(len(alignment.files))])
-            self.crop = new
+            self.record_alignment(alignment, statuses)
+            self.correct_zoom = zoom
+            self.crop, self.edges = new, edges
             if area:
                 self.move_frames(translation(-area[0], -area[1]))
 
         self.work(mark("Falha ao gravar o alinhamento"), align, finish)
 
+    def aligned_edges(self, alignment):
+        """A área que cada foto ocupa depois do alinhamento, para o tratamento não pintar o que ficou vazio."""
+        width, height = alignment.size
+        margin = 1.5        # A interpolação mistura a borda da foto com o vazio
+        whole = [[margin, margin], [width - margin, margin], [width - margin, height - margin], [margin, height - margin]]
+        half, result = translation(0.5, 0.5), dict(self.edges)
+        for file, matrix in zip(alignment.files, alignment.matrices):
+            if matrix is None or np.array_equal(matrix, np.eye(2, 3)):
+                continue
+            move = half @ np.vstack([matrix, [0, 0, 1]]) @ np.linalg.inv(half)
+            result[file.name] = [[(move @ (x, y, 1))[:2].tolist() for x, y in polygon]
+                                 for polygon in (*self.edges.get(file.name, []), whole)]
+        return result
+
+    def init_edges_and_steps(self):
+        self.steps, self.backup_steps, self.edges, self.backup_edges = [], [], {}, {}
+
     def record_alignment(self, alignment, statuses):
         half = translation(0.5, 0.5)    # As matrizes usam o centro do px; a foto na tela, o canto
         for i, (file, matrix, status) in enumerate(zip(alignment.files, alignment.matrices, statuses)):
             info = {'status': status, 'dx': 0.0, 'dy': 0.0, 'angle': 0.0, 'zoom': 1.0, 'blocks': alignment.blocks[i]}
+            if alignment.zooms:
+                info['measured_zoom'] = alignment.zooms[i]
+            elif np.array_equal(matrix, STAY):      # Ajuste à mão de outra foto
+                continue
             if matrix is not None:
                 info.update(zip(('dx', 'dy', 'angle', 'zoom'), map(float, alignment.movement(i))))
                 self.move_frames(half @ np.vstack([matrix, [0, 0, 1]]) @ np.linalg.inv(half), only=file.name)
-            self.alignment[file.name] = info
+            before = self.alignment.get(file.name)
+            if not alignment.zooms and before:      # O ajuste à mão soma ao que já tinha sido feito
+                info = {**before, **{key: before[key] + info[key] for key in ('dx', 'dy', 'angle')},
+                        'zoom': before['zoom'] * info['zoom'], 'status': status or before['status']}
+            self.alignment[file.name] = {**info, 'status': info['status'] or MANUAL}
 
     # Ferramentas sobre a foto
 
@@ -894,7 +1013,7 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.scaleValue.setText(tr("não definido") if unit == "px" else f"{significant(x)} {unit}" if x == y
                                 else f"{significant(x)} × {significant(y)} {unit}")
         self.show_measurements()
-        if changed and self.formula:    # As medidas feitas na foto mudaram de tamanho
+        if changed and (self.functions or self.photo_values):    # As medidas feitas na foto mudaram de tamanho
             self.on_heights_changed()
 
     def find_bar(self):
@@ -903,7 +1022,8 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         if path is None:
             return
         try:
-            bar = find_scale_bar(read_gray8(path))
+            # Um tratamento, como a inversão, pode ter mudado a etiqueta
+            bar = find_scale_bar(inside(read_gray8(self.base_dir() / path.name), self.crop))
         except Exception as e:
             print(f"Erro ao procurar a barra: {e}")
             bar = None
@@ -968,13 +1088,21 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         if new == old:
             return
 
+        before = self.recipe()
+
         def cut(progress):
+            def treat(folder):      # A equalização só conta o que está dentro do recorte
+                if self.steps:
+                    apply_recipe(Recipe(self.steps, before.base, new, self.edges), folder, before)
+
             if new is None:
                 copy_photos(self.uncropped_dir, self.stack_dir, progress)
                 clear_folder(self.uncropped_dir)
+                treat(self.stack_dir)
                 return
             if old is None:
                 copy_photos(self.stack_dir, self.uncropped_dir)
+            treat(self.uncropped_dir)
             cut_photos(self.uncropped_dir, self.stack_dir, new, progress)
 
         def finish():
@@ -1003,14 +1131,18 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         if self.target:
             self.store_measured_value(self.original_line(a, b))
             return
+        self.store_values()     # Um nome escrito e ainda não gravado
         self.measurements.setdefault(self.current_name(), []).append(self.original_line(a, b))
+        self.update_values_section()
         self.show_measurements()
+        self.nameFields[len(self.measurements[self.current_name()]) - 1].setFocus()     # Pronto para dar um nome
 
     def remove_measurement(self, index):
         name = self.current_name()
         del self.measurements[name][index]
         if not self.measurements[name]:
             del self.measurements[name]
+        self.update_values_section()
         self.show_measurements()
 
     def current_lines(self):
@@ -1026,21 +1158,9 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
                 for x0, y0, x1, y1 in lines]
 
     def show_measurements(self):
-        while self.measureList.count():
-            widget = self.measureList.takeAt(0).widget()
-            widget.hide()
-            widget.deleteLater()
+        """Põe as medidas da foto na lista e sobre ela."""
+        self.update_measure_rows()
         lines = [(a, b, self.format_line(a, b)) for a, b in self.current_lines()]
-        for i, (_, _, text) in enumerate(lines):
-            row = QWidget()
-            layout = QHBoxLayout(row)
-            layout.setContentsMargins(0, 0, 0, 0)
-            layout.addWidget(QLabel(tr("Medida {n}", n=i + 1)))
-            layout.addStretch()
-            layout.addWidget(QLabel(f"<b>{text}</b>"))
-            layout.addWidget(self._button(tr("Apagar"), lambda i=i: self.remove_measurement(i)))
-            self.measureList.addWidget(row)
-        self.measureNote.setVisible(not lines)
         # Com mais de uma, o número liga cada linha da foto à da lista
         self.view.set_lines([(a, b, f"{i + 1}: {text}" if len(lines) > 1 else text)
                              for i, (a, b, text) in enumerate(lines)], self.value_lines())
@@ -1048,9 +1168,14 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
     # Alturas
 
     def height_values(self):
-        if self.formula:
-            return self.formula_height_values()
-        return [parse_height(self.heights.get(name, "")) for name in self.names()]
+        return self.heights_for(self.evaluator())
+
+    def thicknesses_for(self, evaluator):
+        """Espessura de cada foto no volume, ou None em todas se não há alturas."""
+        values = self.heights_for(evaluator)
+        if all(v is None for v in values):
+            return values
+        return [float(t) for t in thicknesses(fill_missing(values), self.combo_strategy.currentData())]
 
     def layers(self):
         """[(início, espessura), ...] em px internos do volume, sem arredondar."""
@@ -1067,19 +1192,20 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         return 1 / self.sampling(), self.unitCombo.currentData() if known else ""
 
     def with_unit(self, value):
-        text = significant(value) if self.formula else number(value, 6)     # Só o digitado é exato
+        text = significant(value) if self.height_function else number(value, 6)     # Só o digitado é exato
         return f"{text} {self.unitCombo.currentData()}".rstrip()
 
     def height_texts(self):
         """Altura de cada foto como aparece na tela."""
-        if self.formula:
+        if self.height_function:
             return ["" if value is None else significant(value) for value in self.height_values()]
         return [self.heights.get(name, "") for name in self.names()]
 
     def store_height(self):
         """Grava o que está no campo. O campo pertence à foto em heightEdit.name."""
-        if self.formula:
-            return self.store_values()
+        stored = self.store_values()
+        if self.height_function:
+            return stored
         name = self.heightEdit.property('name')
         text = self.heightEdit.text().strip()
         if not name or text == self.heights.get(name, ""):
@@ -1101,11 +1227,17 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
 
     def fill_uniform(self):
         step = self.uniformSpinbox.value()
-        self.set_formula(None)
+        self.set_height_function(None)
         self.heights.update({name: number(i * step, 6) for i, name in enumerate(self.names())})
         self.on_heights_changed()
 
+    def choose_unit(self):
+        """O usuário escolheu a unidade das alturas."""
+        self.unit_adopted = False
+        self.on_heights_changed()
+
     def on_heights_changed(self):
+        self.adopt_unit()
         self.update_details()
         self.heights_changed.emit()
 
@@ -1115,12 +1247,18 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
             return
         data = load_csv_data(path)
         found = {name: number(data[name], 6) for name in self.names() if name in data}
+        if not found and is_ambiguous(path):
+            QMessageBox.warning(self, tr("Importar alturas"), tr(
+                "Não dá para saber onde cada número termina: neste arquivo, a vírgula separa as colunas "
+                "e parece separar também as casas decimais (12,7).\n\n"
+                "Salve com ponto e vírgula entre as colunas, ou com ponto nas casas decimais (12.7)."))
+            return
         if not found:
             QMessageBox.warning(self, tr("Importar alturas"),
                                 tr("Nenhuma linha do arquivo tem o nome de uma destas imagens.\n"
                                 "A primeira coluna deve ser o nome da imagem, e a segunda, a altura."))
             return
-        self.set_formula(None)
+        self.set_height_function(None)
         self.heights.update(found)
         self.on_heights_changed()
         self.message.emit(tr("{n} de {total} alturas importadas", n=len(found), total=len(self.names())))
@@ -1129,9 +1267,9 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         path, _ = QFileDialog.getSaveFileName(self, tr("Exportar alturas"), tr("alturas.csv"), "CSV (*.csv)")
         if not path:
             return
-        rows = [(name, value) for name, value in zip(self.names(), self.height_values()) if value is not None]
-        if save_csv_data(path, *self.with_formula_columns(rows)):
-            self.message.emit(tr("{n} alturas exportadas", n=len(rows)))
+        self.store_height()
+        if save_csv_data(path, *self.csv_table()):
+            self.message.emit(tr("{n} alturas exportadas", n=sum(v is not None for v in self.height_values())))
         else:
             QMessageBox.critical(self, tr("Erro"), tr("Falha ao gravar o arquivo. Verifique permissões."))
 
@@ -1150,6 +1288,9 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
             if status in NEEDS_REVIEW:
                 text = tr("Alinhamento: não encaixou") if status == 'Não encaixou' else tr("Alinhamento: confira o encaixe")
                 warnings[i] = f"{warnings[i]}\n{text}" if warnings[i] else text
+            if self.is_different(name):
+                text = tr("Tratamento diferente do das outras")
+                warnings[i] = f"{warnings[i]}\n{text}" if warnings[i] else text
         sizes = [float(s) for s in thicknesses(fill_missing(values), strategy)] if filled else [1.0] * len(names)
         self.layer_panel.set_details(self.height_texts(), warnings, sizes)
 
@@ -1160,9 +1301,10 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         self.update_formula_choice()
         if not names:
             self.heightsLabel.setText("")
-        elif not filled and self.formula:
-            self.heightsLabel.setText(tr("Digite ou meça {names} em cada foto, na aba Imagem.",
-                                         names=", ".join(self.formula.variables)))
+        elif not filled and self.height_function:
+            needed = ", ".join(m.name for m in self.height_measures())
+            self.heightsLabel.setText(tr("Digite ou meça {names} em cada foto, na aba Imagem.", names=needed) if needed
+                                      else tr("A função não deu resultado em nenhuma foto."))
         elif not filled:
             self.heightsLabel.setText(tr("Digite a altura de cada foto na aba Imagem, preencha com um passo igual "
                                       "ou importe um CSV pelo menu Arquivo."))
@@ -1191,6 +1333,7 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         name = self.current_name()
         self.heightEdit.setProperty('name', name)
         self.update_values_section()
+        self.update_step_rows()
         if name is None:
             self.imageTab.setText(tr("Imagem"))
             self.heightEdit.clear()
@@ -1204,7 +1347,6 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         row, stem = self.layer_panel.row(), Path(name).stem
         short = stem if len(stem) <= 12 else f"{stem[:5]}…{stem[-5:]}"
         self.imageTab.setText(tr("Imagem {name}", name=short))
-        self.equalizationButton.setText(tr("Equalizar pela imagem {name}", name=short))
 
         values = self.height_values()
         text = self.height_texts()[row]
@@ -1229,12 +1371,16 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
             moved = info['status'] != "Não encaixou"
             texts = [tr(info['status']), tr("{x} e {y} px", x=number(info['dx'], 1), y=number(info['dy'], 1)),
                      f"{number(info['angle'], 2)}°", f"{number(info['zoom'] * 100, 2)}%", str(info['blocks'])]
+            measured = info.get('measured_zoom')
+            if measured and abs(measured - 1) > ZOOM_LIMIT and abs(info['zoom'] - 1) < 1e-6:
+                texts[3] = tr("{zoom}%, não corrigida", zoom=number(measured * 100, 2))
             for i, (label, text) in enumerate(zip(self.alignFields, texts)):
                 label.setText(text if moved or i == 0 else "–")
         self.show_measurements()
 
     def update_theme(self):
         self.update_alignment_summary()
+        self.update_step_rows()
         self.view.viewport().update()
         self.imageList.viewport().update()
         self.layer_panel.profile.update()
@@ -1247,16 +1393,22 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         return {
             'source_dir': self.selected_dir,
             'order': list(self.order),
+            'natural_order': True,
             'resample': self.resample,
             'backup_resample': self.backup_resample,
             'crop': self.crop and list(self.crop),
             'backup_crop': self.backup_crop and list(self.backup_crop),
-            'blur': self.blurSpinbox.value(),
+            'blur': 3,      # Não é lido: versões anteriores do programa precisam dele para abrir o projeto
+            'steps': self.steps,
+            'backup_steps': self.backup_steps,
+            'edges': self.edges,
+            'backup_edges': self.backup_edges,
             'measurements': {name: [list(line) for line in lines] for name, lines in self.measurements.items()},
             'frames': lists(self.frames),
             'backup_frames': lists(self.backup_frames),
             'alignment': self.alignment,
             'backup_alignment': self.backup_alignment,
+            'correct_zoom': self.correct_zoom,
         }
 
     def get_depth_state(self):
@@ -1267,15 +1419,36 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
             'direction': 'inc',     # Não muda o cálculo; mantido para versões anteriores do programa
             'strategy': self.combo_strategy.currentData(),
             'height_unit': self.unitCombo.currentData(),
-            'formula': self.get_formula_state(),
+            'functions': self.get_function_state(),
             'layers': [list(layer) for layer in self.layers()],
         }
+
+    def get_editable_state(self):
+        """O que Desfazer traz de volta, sem os valores calculados nem os campos dos botões."""
+        return {'import': self.get_state(), 'depth': {
+            'values': dict(self.heights), 'strategy': self.combo_strategy.currentData(),
+            'height_unit': self.unitCombo.currentData(), 'functions': self.get_function_state()}}
+
+    def set_editable_state(self, state, photo=None):
+        """As fotos já devem estar no lugar. photo: a que deve aparecer."""
+        name, tool, depth = photo or self.current_name(), self.view.tool, state['depth']
+        self.set_state(state['import'], {**depth, 'uniform_step': self.uniformSpinbox.value()})
+        self.heights = dict(depth['values'])    # Também as das fotos apagadas
+        if name in self.names():
+            self.imageList.setCurrentRow(self.names().index(name))
+        if tool == MEASURE and self.names():    # Desfazer uma medida não interrompe a medição
+            self.set_tool(MEASURE)
+        self.heights_changed.emit()
 
     def set_state(self, state, depth):
         """As fotos do projeto já devem estar em stack_dir."""
         self.heightEdit.setProperty('name', None)   # O campo ainda tem o texto do trabalho anterior
         self.selected_dir = state['source_dir']
-        self.set_order(state.get('order', []))
+        order = state.get('order', [])
+        if not order and not state.get('natural_order'):
+            # Projetos de antes da ordem pelo número (1, 2, 10) abrem na que tinham (1, 10, 2)
+            order = [f.name for f in sorted(self.stack_dir.iterdir())]
+        self.set_order(order)
         self.resample = state['resample']
         self.backup_resample = state['backup_resample']
         self.crop = None
@@ -1283,13 +1456,16 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         # Nos projetos de antes do recorte ajustável, o que foi cortado não está no arquivo
         self.crop, self.backup_crop = (tuple(box) if box else None
                                        for box in (state.get('crop'), state.get('backup_crop')))
-        self.blurSpinbox.setValue(state['blur'])
+        # Nos projetos de antes das etapas, os tratamentos já feitos são parte das fotos
+        self.steps, self.backup_steps = state.get('steps', []), state.get('backup_steps', [])
+        self.edges, self.backup_edges = state.get('edges', {}), state.get('backup_edges', {})
         # Projetos salvos antes da área Imagens não têm os itens abaixo
         self.measurements = {n: [list(line) for line in lines] for n, lines in state.get('measurements', {}).items()}
         self.frames = {n: np.array(m) for n, m in state.get('frames', {}).items()}
         self.backup_frames = {n: np.array(m) for n, m in state.get('backup_frames', {}).items()}
         self.alignment = state.get('alignment', {})
         self.backup_alignment = state.get('backup_alignment', {})
+        self.correct_zoom = state.get('correct_zoom', True)
 
         for widget in (self.uniformSpinbox, self.combo_strategy, self.unitCombo):
             widget.blockSignals(True)
@@ -1301,6 +1477,6 @@ class ImagesArea(FormulaHeightsMixin, PanelMixin, QWidget):
         # Eles também omitiam as alturas "0.0", que era o valor inicial da tabela
         missing = "0" if depth['values'] and 'measurements' not in state else ""
         self.heights = {file.name: depth['values'].get(file.name, missing) for file in self.files()}
-        self.set_formula_state(depth.get('formula'))
+        self.set_function_state(depth)
         self.imageList.setCurrentRow(0)
         self.refresh_display()

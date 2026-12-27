@@ -170,14 +170,14 @@ def test_alturas_digitadas_chegam_ao_volume(window, source):
     page.heightEdit.setText('11,5')
     window.show_area(main.VOLUME)                                 # Sem Enter e sem botão Salvar
     assert page.heights['02.png'] == '11,5'
-    assert real_thicknesses(window) == pytest.approx([1.1, 0.1, 0.1])
+    assert real_thicknesses(window) == pytest.approx([0.55, 0.6, 0.05])
 
     window.show_area(main.IMAGES)
     page.uniformSpinbox.setValue(0.3)
     page.uniformButton.click()
     assert list(page.heights.values()) == ['0', '0,3', '0,6']
     window.show_area(main.VOLUME)
-    assert real_thicknesses(window) == pytest.approx([0.3] * 3)
+    assert real_thicknesses(window) == pytest.approx([0.15, 0.3, 0.15])
 
 
 def test_csv_ida_e_volta(window, source, tmp_path, monkeypatch):
@@ -212,6 +212,23 @@ def test_volume_so_recarrega_o_que_mudou(window, source, monkeypatch):
     assert visit() == ['receive_geometry_data']
     page.run_invert()
     assert visit() == ['reload_volume']
+
+
+def test_media_central_e_o_padrao_so_dos_projetos_novos(window, source, tmp_path):
+    page = window.page_images
+    assert page.combo_strategy.currentData() == 'centerAvg'
+    open_folder(window, source)
+    page.combo_strategy.setCurrentIndex(page.combo_strategy.findData('troughNext'))
+    assert window.write_project(tmp_path / 'antigo.rec3d')
+    open_folder(window, source)                                   # A mesma pasta mantém
+    assert page.combo_strategy.currentData() == 'troughNext'
+    other = tmp_path / 'outra'
+    other.mkdir()
+    cv2.imwrite(str(other / '00.png'), np.zeros((40, 50), np.uint8))
+    open_folder(window, other)
+    assert page.combo_strategy.currentData() == 'centerAvg'
+    assert window.open_project(tmp_path / 'antigo.rec3d')         # O salvo volta com o modo que tinha
+    assert page.combo_strategy.currentData() == 'troughNext'
 
 
 def test_outra_pasta_nao_herda_alturas_nem_medidas(window, source, tmp_path):
@@ -250,7 +267,7 @@ def test_abre_projeto_da_versao_anterior(window, source, tmp_path):
     del old['volume']['exaggeration']
     old['volume']['scale'] = {'x': [0.5, 'μm'], 'y': [0.5, 'μm'], 'z': [0.1, 'μm']}
     path = tmp_path / 'antigo.rec3d'
-    save_project(path, json.loads(json.dumps(old)), page.stack_dir, page.backup_dir, page.uncropped_dir)
+    save_project(path, json.loads(json.dumps(old)), page.stack_dir, page.backup_dir, page.uncropped_dir, page.untreated_dir)
     assert window.open_project(path)
     assert page.heights == {'00.png': '0', '01.png': '1,5', '02.png': '4.25'}
     # O Fator Z era 10 px por μm. A escala da foto dá 2 px por μm: o exagero era de 5 vezes
@@ -295,13 +312,13 @@ def test_modo_escuro_e_lembrado_e_nao_muda_as_fotos(window, source, app):
     open_folder(window, source)
     window.show_area(main.VOLUME)
     before = window.image_files()
-    window.darkAction.trigger()
+    window.toggle_theme()
     assert theme.current.dark and preferences.load()['dark']
     red = window.page_volume.plotter.background_color.float_rgb[0]
     assert red == pytest.approx(0x19 / 255, abs=0.01)
     assert window.image_files() == before
     assert main.preferences.load()['dark']
-    window.darkAction.trigger()
+    window.toggle_theme()
     assert not theme.current.dark and not preferences.load()['dark']
 
 
@@ -311,7 +328,7 @@ def test_preferencias_danificadas_nao_impedem_a_abertura(app, tmp_path, monkeypa
     file.parent.mkdir(parents=True)
     for text in ('{', '[]', '{"recent": [1, {"path": ""}]}'):
         file.write_text(text)
-        assert preferences.load() == {'dark': False, 'language': None, 'recent': []}
+        assert preferences.load() == {'dark': False, 'language': None, 'recent': [], 'report': None}
 
 
 def test_cabe_em_tela_pequena(window, source):
@@ -384,9 +401,9 @@ def test_unidade_das_alturas_da_a_proporcao_real(window, source):
     page.unitCombo.setCurrentIndex(page.unitCombo.findData('μm'))
     window.show_area(main.VOLUME)
     dx, dy, sizes, unit = volume.real_geometry()
-    assert (dx, dy) == pytest.approx((500, 500)) and unit == 'nm' and sizes == pytest.approx([1000] * 3)
+    assert (dx, dy) == pytest.approx((500, 500)) and unit == 'nm' and sizes == pytest.approx([500, 1000, 500])
     volume.realButton.click()
-    assert volume.actors['Left'].GetBounds()[4:] == pytest.approx((0, 6))
+    assert volume.actors['Left'].GetBounds()[4:] == pytest.approx((0, 4))
 
 
 # Recorte ajustável

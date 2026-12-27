@@ -1,9 +1,9 @@
 """Cursor de mão sobre tudo o que pode ser clicado."""
 from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QComboBox, QMenu, QSlider, QTabBar)
+from PySide6.QtWidgets import (QAbstractButton, QAbstractItemView, QApplication, QComboBox, QMenu, QMenuBar, QSlider, QTabBar)
 from superqt import QRangeSlider
 
-CLICKABLE = (QAbstractButton, QComboBox, QSlider, QRangeSlider, QTabBar, QMenu)
+CLICKABLE = (QAbstractButton, QComboBox, QSlider, QRangeSlider, QTabBar, QMenu, QMenuBar)
 
 
 class _Disabled(QObject):

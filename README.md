@@ -18,10 +18,20 @@ The depth function **relative** to the top-most number, associated with image 00
 
 [Nova interface](docs/interface.md)
 
+[Tratamento das fotos: etapas, filtros e benchmarks](docs/tratamentos.md)
+
+[Relatório em PDF e Word](docs/relatorio.md)
+
+[Abrir fotos, TIFF de várias páginas e CSV](docs/abrir-fotos.md)
+
+[Testes de confiabilidade: o que o programa acerta e onde erra](docs/testes-de-confiabilidade.md)
+
 [Identidade visual](docs/identidade-visual.md)
 
 [Correções e desempenho](docs/melhorias-2026-12.md)
 
-[Medidas por foto e fórmulas de altura](docs/medidas-por-foto.md)
+[Funções: medidas com nome, prefixos, operadores e exemplos](docs/funcoes.md)
+
+[Medidas por foto e alturas calculadas](docs/medidas-por-foto.md)
 
 [Idiomas](docs/idiomas.md)
