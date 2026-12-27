@@ -1,174 +1,40 @@
-"""
-Altura de cada foto calculada a partir de medidas com nome (d1, d2...) e de uma fórmula.
-
-As fórmulas podem vir de um projeto de outra pessoa: só contas são aceitas, nunca código.
-"""
-import ast
-import math
+"""Alturas a partir dos resultados de uma função em cada foto."""
 import re
-from dataclasses import dataclass
 
-from i18n import mark, tr
+from expressions import RESERVED, FormulaError, check_name
+from functions import DEFAULT_UNIT, UNITS, Function, Measure
+from i18n import mark
 
-# O que o resultado da fórmula representa
+# O que o resultado da função representa
 REMAINING, HEIGHT, REMOVED = 'remaining', 'height', 'removed'
 KINDS = {
     REMAINING: mark("Profundidade que resta"),
     HEIGHT: mark("Altura da foto"),
     REMOVED: mark("Espessura removida"),
 }
+KIND_NOTES = {
+    REMAINING: mark("O que ainda resta da marca, como a profundidade de uma indentação. Diminui a cada polimento, "
+                    "e a diferença entre duas fotos é o que foi removido."),
+    HEIGHT: mark("A posição da foto, medida sempre a partir do mesmo ponto."),
+    REMOVED: mark("O que saiu entre a foto anterior e esta. O programa soma tudo, e a primeira foto fica em 0."),
+}
 
-MAX_LENGTH = 300            # Caracteres de uma fórmula
-MAX_DEPTH = 40              # Contas dentro de contas
-DIAGONAL_DIFFERENCE = 0.05  # Entre as duas diagonais do modelo Vickers
+DIAGONAL_DIFFERENCE = 0.05  # Entre as duas diagonais de uma indentação Vickers
 STEP_OUTLIER = 5            # Quantas vezes o passo comum entre fotos
 
-CONSTANTS = {'pi': math.pi}
-
-
-def _mean(*values):
-    return sum(values) / len(values)
-
-
-# nome: (função, quantidade mínima e máxima de valores)
-FUNCTIONS = {
-    'sqrt': (math.sqrt, 1, 1), 'raiz': (math.sqrt, 1, 1),
-    'abs': (abs, 1, 1),
-    'min': (min, 2, None), 'max': (max, 2, None),
-    'mean': (_mean, 2, None), 'media': (_mean, 2, None), 'média': (_mean, 2, None),
-    'sin': (lambda x: math.sin(math.radians(x)), 1, 1), 'sen': (lambda x: math.sin(math.radians(x)), 1, 1),
-    'cos': (lambda x: math.cos(math.radians(x)), 1, 1),
-    'tan': (lambda x: math.tan(math.radians(x)), 1, 1),
-}
-OPERATORS = {
-    ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b,
-    ast.Div: lambda a, b: a / b, ast.Pow: lambda a, b: a ** b,
-}
-SIGNS = {ast.UAdd: lambda a: a, ast.USub: lambda a: -a}
-
-
-class FormulaError(ValueError):
-    """Erro com mensagem pronta para mostrar na tela."""
-
-
-def _python_text(text):
-    """A fórmula como o usuário escreve (vírgula decimal, ^ e ;) na forma que o ast entende."""
-    result, stack, i = [], [], 0
-    while i < len(text):
-        char = text[i]
-        if char == '(':
-            # Parêntese logo depois de um nome é de função
-            stack.append(bool(re.search(r'\w\s*$', text[:i])))
-        elif char == ')' and stack:
-            stack.pop()
-        number = re.match(r'\d+,\d+', text[i:]) if not re.search(r'[\w.,]$', text[:i]) else None
-        if number:
-            if any(stack):      # max(3,4) pode ser um número ou dois: não dá para adivinhar
-                raise FormulaError(tr("Dentro de uma função, separe os valores com ponto e vírgula "
-                                      "e use ponto nos decimais: max(d1; 2.5)"))
-            result.append(number.group().replace(',', '.'))
-            i += number.end()
-            continue
-        result.append('**' if char == '^' else ',' if char == ';' and any(stack) else char)
-        i += 1
-    return ''.join(result).strip()
-
-
-class Expression:
-    """Uma conta já conferida. variables: nomes das medidas, na ordem em que aparecem."""
-
-    def __init__(self, text):
-        self.variables = []
-        if not text.strip():
-            raise FormulaError(tr("Escreva a fórmula."))
-        if len(text) > MAX_LENGTH:
-            raise FormulaError(tr("A fórmula é longa demais."))
-        try:
-            tree = ast.parse(_python_text(text), mode='eval').body
-        except FormulaError:
-            raise
-        except (SyntaxError, ValueError, RecursionError, MemoryError):
-            raise FormulaError(tr("Não entendi a fórmula. Confira os parênteses e os sinais.")) from None
-        self._compute = self._build(tree, 0)
-        if not self.variables:
-            raise FormulaError(tr("Use pelo menos uma medida na fórmula, como d1."))
-
-    def _build(self, node, depth):
-        """Função(valores) que faz a conta do nó. Tudo o que não está nas listas acima é recusado."""
-        if depth > MAX_DEPTH:
-            raise FormulaError(tr("A fórmula é longa demais."))
-        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
-            # Como float, 9^9^9 dá erro na hora em vez de travar o programa
-            try:
-                value = float(node.value)
-            except OverflowError:
-                raise FormulaError(tr("A fórmula tem um número grande demais.")) from None
-            return lambda values: value
-        if isinstance(node, ast.Name):
-            name = node.id
-            if name in CONSTANTS:
-                return lambda values: CONSTANTS[name]
-            if name in FUNCTIONS:
-                raise FormulaError(tr("{name} é uma função: use {name}(…).", name=name))
-            if name not in self.variables:
-                self.variables.append(name)
-            return lambda values: values[name]
-        if isinstance(node, ast.BinOp) and type(node.op) in OPERATORS:
-            operation = OPERATORS[type(node.op)]
-            left, right = self._build(node.left, depth + 1), self._build(node.right, depth + 1)
-            return lambda values: operation(left(values), right(values))
-        if isinstance(node, ast.UnaryOp) and type(node.op) in SIGNS:
-            sign, value_of = SIGNS[type(node.op)], self._build(node.operand, depth + 1)
-            return lambda values: sign(value_of(values))
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
-            name = node.func.id
-            if name not in FUNCTIONS:
-                raise FormulaError(tr("Não conheço a função {name}.", name=name))
-            function, least, most = FUNCTIONS[name]
-            if len(node.args) < least or (most and len(node.args) > most):
-                raise FormulaError(tr("Confira quantos valores vão em {name}(…).", name=name))
-            arguments = [self._build(argument, depth + 1) for argument in node.args]
-            return lambda values: function(*(argument(values) for argument in arguments))
-        raise FormulaError(tr("A fórmula só aceita números, medidas, + − * / ^ e as funções da lista."))
-
-    def __call__(self, values):
-        """Resultado para {medida: número}. FormulaError se a conta não existe (dividir por zero, por exemplo)."""
-        try:
-            result = self._compute({name: float(value) for name, value in values.items()})
-        except (ZeroDivisionError, OverflowError, ValueError, TypeError):
-            result = None
-        # Uma potência fracionária de número negativo dá um número complexo
-        if not isinstance(result, float) or not math.isfinite(result):
-            raise FormulaError(tr("A conta não tem resultado com estes valores."))
-        return result
-
-
-@dataclass(frozen=True)
-class Formula:
-    name: str
-    text: str
-    kind: str
-    key: str = ''       # Só dos modelos do programa, que não podem ser editados
-
-    def __post_init__(self):
-        if self.kind not in KINDS:
-            raise FormulaError(tr("Escolha o que a fórmula calcula."))
-        object.__setattr__(self, 'expression', Expression(self.text))
-
-    @property
-    def variables(self):
-        return self.expression.variables
-
-
 # Pirâmide de 136° entre faces: a profundidade é diagonal / (2 √2 tan 68°) = diagonal / 7,0006
-VICKERS = Formula(mark("Vickers"), "(d1 + d2) / 2 / 7", REMAINING, 'vickers')
+VICKERS_TEXT = "(d1 + d2) / 14"
+VICKERS_MEASURES = ('d1', 'd2')
 
 
-def diagonals_differ(formula, values):
+def is_vickers(function):
+    """A conta do modelo, que ganha a conferência das diagonais."""
+    text = re.sub(r'\s', '', function.text)
+    return re.sub(rf'^{function.name}=', '', text) == VICKERS_TEXT.replace(' ', '')
+
+
+def diagonals_differ(a, b):
     """As diagonais de uma indentação Vickers deveriam ser quase iguais."""
-    if formula.key != VICKERS.key:
-        return False
-    a, b = values['d1'], values['d2']
     return a > 0 and b > 0 and abs(a - b) > DIAGONAL_DIFFERENCE * (a + b) / 2
 
 
@@ -213,3 +79,55 @@ def unusual_steps(values):
     middle = len(ordered) // 2
     typical = ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) / 2
     return [i for i, step in steps.items() if typical and step > STEP_OUTLIER * typical]
+
+
+def upgrade(state, height_unit):
+    """
+    As fórmulas dos projetos de 26/12/2026 na forma das funções. Elas tinham nomes livres, vírgula
+    entre valores, nomes de função em português e medidas na unidade das alturas.
+    """
+    names = {'mean': 'average', 'media': 'average', 'média': 'average', 'raiz': 'sqrt', 'sen': 'sin'}
+    saved = list(state['saved'])
+    if state['builtin']:
+        saved.append({'name': 'prof', 'text': VICKERS_TEXT, 'kind': REMAINING})
+    functions, used, kind = [], None, REMAINING
+    variables = []
+    for formula in saved:
+        text = re.sub(r'\b[^\W\d]\w*(?=\s*\()', lambda m: names.get(m.group(), m.group()), formula['text'])
+        text = re.sub(r'(?<!\d),|,(?!\d)', ';', text)
+        # Uma medida chamada height ou index agora é uma palavra do programa
+        text = re.sub(r'\b[^\W\d]\w*(?!\w*\s*\()', lambda m: free_name(m.group(), ()) if m.group() != 'pi' else 'pi', text)
+        words = re.findall(r'\b[^\W\d]\w*(?!\w*\s*\()', text)
+        variables += [w for w in words if w != 'pi' and w not in variables]
+        functions.append((formula, text))
+    variables += [n for photo in state['photos'].values() for group in ('values', 'new') for n in photo[group]
+                  if free_name(n, ()) not in variables]
+    variables = list(dict.fromkeys(free_name(name, ()) for name in variables))
+    converted = []
+    for formula, text in functions:
+        name = free_name(re.sub(r'\W+', '_', formula['name']).strip('_'), [*variables, *(f.name for f in converted)])
+        converted.append(Function(name, text))
+        if (formula is saved[-1]) if state['builtin'] else formula['name'] == state['used']:
+            used, kind = name, formula['kind']
+    # Sem unidade das alturas, o que foi digitado não tinha unidade nenhuma
+    typed = any('text' in value for photo in state['photos'].values() for group in ('values', 'new')
+                for value in photo[group].values())
+    unit = height_unit if height_unit in UNITS else "" if typed else DEFAULT_UNIT
+    photos = {photo: {**entry, **{group: {free_name(n, ()): v for n, v in entry[group].items()} for group in ('values', 'new')}}
+              for photo, entry in state['photos'].items()}
+    return {'height': used, 'kind': kind, 'functions': [f.as_dict() for f in converted],
+            'measures': [vars(Measure(name, unit)) for name in variables], 'photos': photos}
+
+
+def free_name(name, taken):
+    """O nome, ou um parecido que possa ser usado."""
+    if not name or name[0].isdigit():
+        name = f"f_{name}"
+    base, n = name, 2
+    while name in taken or name.lower() in RESERVED:
+        name, n = f"{base}_{n}", n + 1
+    try:
+        check_name(name)
+    except FormulaError:
+        return free_name("f", taken)
+    return name

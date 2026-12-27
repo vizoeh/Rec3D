@@ -1,30 +1,28 @@
-# Medidas por foto e fórmulas de altura (dezembro de 2026)
+# Medidas por foto e alturas calculadas (dezembro de 2026)
 
-A altura de cada foto pode ser calculada dentro do programa, a partir de medidas dela. Quem prefere digitar as alturas não precisa mudar nada.
+O uso, com todas as funções, prefixos e operadores, está em [funcoes.md](funcoes.md). Aqui ficam as decisões e os detalhes do código.
 
-## Como usar
+## Avisos
 
-1. Em **Imagens > Todas as imagens > Alturas**, troque **Origem** de Digitadas para **Vickers**, ou crie a sua conta em **Fórmulas…**.
-2. Defina a escala da foto, se for medir sobre ela, e a unidade das alturas. Se nada foi digitado ainda, a unidade da escala é adotada na primeira medida.
-3. Na aba **Imagem**, preencha **Medidas para a altura**:
-   - **Digitando:** Enter passa para o campo seguinte e, no último, para a próxima foto.
-   - **Medindo:** clique em **Medir** ao lado de d1 e arraste sobre a foto. O programa pede d2 em seguida. Ao trocar de foto, ele continua com as medidas que faltam nela. Escolher outra ferramenta encerra a série.
+O triângulo na lista de camadas aparece quando:
+- a função da altura não tem resultado na foto, com o motivo;
+- as duas diagonais de uma função `(d1 + d2) / 14` diferem mais de 5%;
+- a distância até a foto anterior é mais de 5 vezes a distância mediana, o que costuma ser erro de digitação (só com 4 distâncias ou mais);
+- a altura inverte o sentido das outras, ou o resultado não é positivo;
+- a foto de uma troca de indentação foi apagada do projeto.
 
-A altura aparece na hora na lista, no perfil e no volume. O campo da altura fica só para leitura.
+Os limites de 5% e de 5 vezes foram escolhidos para este programa, não vêm de uma norma. Estão no início de `height_formulas.py`.
 
-## O que a fórmula pode calcular
+O 14 do Vickers vem da geometria do penetrador de 136°: a profundidade é a diagonal média dividida por 2√2·tan 68° = 7,0006.
 
-| Tipo | O que é | Altura da foto |
-|---|---|---|
-| Profundidade que resta | O que sobra da marca, como na indentação Vickers | O próprio resultado. O removido é a diferença entre duas fotos seguidas |
-| Altura da foto | Posição medida sempre a partir do mesmo ponto | O próprio resultado |
-| Espessura removida | O que saiu desde a foto anterior, com micrômetro, por exemplo | A soma até ela. A primeira foto fica em 0 |
+## Lista de medidas e valores
 
-**Vickers** é `(d1 + d2) / 2 / 7`. O 7 vem da geometria do penetrador de 136°: a profundidade é a diagonal dividida por 2√2·tan 68° = 7,0006.
+- A lista está em `measure_list.py`. Uma medida sem nome é uma linha em `ImagesArea.measurements`. Com nome, ela fica em `photo_values`. Os projetos já salvos não mudam de formato.
+- `ImagesArea.measures` guarda a unidade e a descrição de cada nome. Um nome que nenhuma foto, função ou valor usa sai da lista ao ser apagado ou trocado.
+- As linhas da tela só são refeitas quando mudam (`shown_rows`), para o campo em uso não perder o foco.
+- Os valores estão em `values_tab.py` e em `ImagesArea.values`. No projeto, ficam em `functions.results`, que os projetos antigos não têm. Os primeiros valores guardavam `function` e `inputs` em vez de `text`, e `Value.from_dict` ainda os lê.
 
 ## Troca de indentação
-
-Quando a indentação está sumindo, faça outra **na mesma superfície** e fotografe com as duas. Nessa foto, marque **Troca de indentação nesta foto** e meça também a nova. A antiga dá a altura da foto, e a nova é a referência das seguintes.
 
 Exemplo com 1 μm removido por foto:
 
@@ -40,35 +38,13 @@ Sem a marcação, a foto 03 pareceria estar 6 μm acima da 02. Depois da troca, 
 
 Se faltar a medida antiga ou a nova na foto da troca, as fotos seguintes ficam sem altura, com um aviso. O programa não adivinha quanto foi removido.
 
-## Fórmulas próprias
+## Projetos e arquivos
 
-- As medidas têm os nomes que você quiser (`d1`, `largura`), e cada nome vira um campo em todas as fotos.
-- Contas: `+ - * / ^` e parênteses. Funções: `sqrt`, `abs`, `min`, `max`, `mean`, `sin`, `cos` e `tan`, com ângulos em graus. `raiz`, `média` e `sen` também funcionam. `pi` é uma constante.
-- O decimal pode ter vírgula ou ponto. Dentro de uma função, use ponto no decimal e ponto e vírgula entre os valores: `max(d1; 2.5)`. O programa recusa `max(3,4)`, que poderia ser um número ou dois.
-- As medidas feitas na foto são convertidas para a unidade das alturas. As digitadas entram como estão.
-- As fórmulas são salvas no projeto e continuam disponíveis ao abrir outra pasta na mesma sessão.
-
-Um projeto pode vir de outra pessoa, então a fórmula nunca é executada como código: só passam números, medidas, as operações e as funções acima.
-
-## Avisos
-
-O triângulo na lista de camadas aparece quando:
-- falta uma medida, a escala ou a unidade;
-- as duas diagonais do modelo Vickers diferem mais de 5%;
-- a distância até a foto anterior é mais de 5 vezes a distância mediana, o que costuma ser erro de digitação (só com 4 distâncias ou mais);
-- a altura inverte o sentido das outras, ou o resultado não é positivo;
-- a foto de uma troca de indentação foi apagada do projeto.
-
-Os limites de 5% e de 5 vezes foram escolhidos para este programa, não vêm de uma norma. Estão no início de `height_formulas.py`.
-
-## O que acompanha as medidas
-
-- A medida feita na foto é guardada em px da foto original: continua certa depois de recortar, alinhar ou reduzir, e se refaz quando a escala muda.
-- Mudar uma foto de lugar leva as medidas junto.
-- **Exportar alturas** (CSV) ganha uma coluna por medida, depois da altura. O arquivo continua podendo ser importado.
-- Importar um CSV ou usar **Passo igual** volta a origem para Digitadas. As medidas ficam guardadas.
-- Ao voltar para Digitadas sem nenhuma altura digitada, os campos começam com as calculadas.
-- Projetos antigos abrem como antes, com alturas digitadas. Uma versão anterior do Rec3D abre os projetos novos, mas mostra só as alturas digitadas.
+- A medida feita na foto é guardada em px da foto original.
+- Com a unidade das alturas por definir, o programa adota a do resultado da função. Ao voltar para Digitadas com alturas que já existiam, ela volta a ficar por definir.
+- Ao voltar para Digitadas sem nenhuma altura digitada, os campos começam com as calculadas. Importar um CSV ou usar **Passo igual** também volta para Digitadas. As medidas ficam guardadas.
+- Projetos com as fórmulas da primeira versão (26/12/2026) são convertidos ao abrir. Os mais antigos abrem com as alturas digitadas.
+- Uma versão anterior do Rec3D abre os projetos novos, mas mostra só as alturas digitadas.
 
 ## Limitações
 
@@ -77,8 +53,21 @@ Os limites de 5% e de 5 vezes foram escolhidos para este programa, não vêm de 
 - Se você mudar a ordem das fotos e depois apagar a da troca de indentação, o aviso pode aparecer na foto errada ou não aparecer.
 - Testado no Linux, em português e inglês. Falta o teste no Windows.
 
-## Código e desempenho
+## Código
 
-`height_formulas.py` tem as contas, sem interface. `formula_heights.py` é a parte da área Imagens, e `formula_dialog.py`, a janela. `formatting.py` reúne a escrita de números, que estava em `images_area.py`.
+| Arquivo | Conteúdo |
+|---|---|
+| `expressions.py` | Leitura do texto e contas. Lê o texto por conta própria e nunca o executa como código |
+| `functions.py` | Medidas, funções, conferência de nomes e ciclos, resultado em cada foto |
+| `function_library.py` | Arquivos de `Documentos/Rec3D/CustomFunctions` |
+| `height_formulas.py` | Do resultado para a altura, troca de indentação, conversão dos projetos antigos |
+| `formula_heights.py` | Parte da área Imagens |
+| `formula_dialog.py`, `measure_dialog.py`, `values_table.py` | Janelas |
 
-Calcular as alturas de 200 fotos, metade das medidas feita sobre a foto, leva cerca de 2 ms (container Linux de 4 núcleos).
+Para criar uma função pronta, ponha a conta em `FUNCTIONS` ou `GROUPS` (`expressions.py`), a descrição em `REFERENCE` (`functions.py`) e a linha em `funcoes.md`. Um teste confere se todas estão na lista da janela.
+
+Um limite de 200.000 passos por resultado impede que uma função travada no projeto de outra pessoa trave o programa.
+
+## Desempenho
+
+Com 200 fotos, metade das medidas feita sobre a foto (container Linux de 4 núcleos, durante outra execução): 5 a 9 ms para calcular todas as alturas e 95 ms para a tabela inteira, com uma função que usa média e desvio padrão de todas as fotos.

@@ -17,6 +17,11 @@ def significant(value):
     return number(value, max(0, 3 - int(np.floor(np.log10(abs(value))))) if value else 0)
 
 
+def shown(value):
+    """(número, unidade) como aparece na tela."""
+    return f"{significant(value[0])} {value[1]}".rstrip()
+
+
 def parse_height(text):
     """Valor digitado, com vírgula ou ponto. None se vazio; ValueError se não for número."""
     text = text.strip().replace(',', '.')

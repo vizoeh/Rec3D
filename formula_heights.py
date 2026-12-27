@@ -1,204 +1,141 @@
 """
-Alturas calculadas por uma fórmula, dentro da área Imagens.
+Medidas com nome, funções e alturas calculadas, dentro da área Imagens.
 
-Cada foto guarda medidas com nome (d1, d2...), digitadas ou feitas sobre ela, e a fórmula escolhida
-transforma essas medidas em altura. As contas ficam em height_formulas.py.
+Cada foto guarda valores das medidas (d1, d2...), digitados ou feitos sobre ela. As funções fazem
+contas com eles, e uma delas pode dar a altura de cada foto. As contas ficam em functions.py, a lista
+de medidas da foto, em measure_list.py, e a aba Valores, em values_tab.py.
 """
+from dataclasses import replace
+
 import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QLineEdit, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QComboBox, QDialog, QMessageBox, QVBoxLayout, QWidget
 
+import function_library
 import height_formulas
-import theme
-from formatting import number, parse_height, significant
-from formula_dialog import FormulaDialog
-from height_formulas import REMAINING, REMOVED, VICKERS, Formula, FormulaError
+from expressions import FormulaError, rename
+from formatting import number, parse_height, shown
+from formula_dialog import FunctionDialog
+from functions import NEW, OWN, PHOTO, Evaluator, Function, Measure, Registry, Value, with_dependencies
+from height_formulas import KIND_NOTES, KINDS, REMAINING, REMOVED, VICKERS_MEASURES, VICKERS_TEXT
 from i18n import tr
+from measure_dialog import MeasureDialog
+from measure_list import MeasureListMixin
 from photo_view import MEASURE, SELECT
 from scale import METERS
+from values_tab import ValuesTabMixin
+from values_table import ValuesTable
 
-# Grupos de medidas de uma foto. 'new' são as da indentação nova, na foto em que houve a troca
-VALUES, NEW = 'values', 'new'
+TYPED, VICKERS, LIBRARY = '', '#vickers', '#library:'       # Escolhas de origem que não são funções do projeto
 
 
-class FormulaHeightsMixin:
+class FormulaHeightsMixin(MeasureListMixin, ValuesTabMixin):
     def init_formulas(self):
-        self.formula = None         # A que calcula as alturas, ou None se elas são digitadas
-        self.formulas = []          # As criadas pelo usuário, salvas no projeto
+        self.measures = []              # [Measure], na ordem em que aparecem
+        self.functions = []             # [Function] do projeto
+        self.values = []                # [Value] da aba Valores
+        self.height_function = None     # Nome da que calcula as alturas, ou None se elas são digitadas
+        self.height_kind = REMAINING    # O que o resultado dela representa
+        self.unit_adopted = False       # A unidade das alturas veio da função, e não do usuário
         # {foto: {'values': {medida: valor}, 'new': {...}, 'switched': bool}}, em que o valor é
-        # {'text': digitado} ou {'line': [x0, y0, x1, y1] em px da foto original}
+        # {'text': digitado} ou {'line': [x0, y0, x1, y1] em px da foto original}. 'new' são as da
+        # indentação nova, na foto em que houve a troca
         self.photo_values = {}
-        self.target = None          # (grupo, medida) que a próxima linha na foto vai preencher
-        self.measuring = False      # Medindo em série: continua na próxima foto
+        self.target = None              # (grupo, medida) que a próxima linha na foto vai preencher
+        self.measuring = False          # Medindo em série: continua na próxima foto
+        self.rebuild_registry()
 
-    # Construção da tela
+    def rebuild_registry(self):
+        self.registry = Registry(self.functions, self.measures, self.height_function)
 
-    def build_formula_choice(self, section):
-        self.formulaCombo = QComboBox()
-        self.formulaCombo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.formulaCombo.setMinimumContentsLength(8)
-        self.formulaCombo.setToolTip(tr("Alturas digitadas uma a uma, ou calculadas das medidas de cada foto."))
-        self.formulaCombo.activated.connect(lambda _: self.set_formula(self.formulaCombo.currentData()))
-        self.formulaButton = self._button(tr("Fórmulas…"), self.open_formula_dialog,
-                                          tr("Cria e edita as contas que transformam medidas em altura."))
-        self._row(section, tr("Origem"), self.formulaCombo, self.formulaButton)
-        self.formulaNote = self._note(section)
-        self.fill_formula_choice()
+    def evaluator(self):
+        """Resultados com o que há agora. Não guarde: ele não acompanha as mudanças."""
+        return Evaluator(self.registry, self)
 
-    def build_values_section(self, column):
-        self.valuesSection = QWidget()
-        outer = QVBoxLayout(self.valuesSection)
-        outer.setContentsMargins(0, 0, 0, 0)
-        section = self._section(outer, tr("Medidas para a altura"))
-        self.valuesNote = self._note(section)
-        self.valueFields = {}       # {(grupo, medida): campo}
-        self.valueButtons = {}
-        self.valueRows = {}
-        for group in (VALUES, NEW):
-            if group == NEW:
-                self.switchCheck = QCheckBox(tr("Troca de indentação nesta foto"))
-                self.switchCheck.setToolTip(tr(
-                    "Marque quando a indentação está sumindo e você fez outra nesta mesma superfície.\n"
-                    "Meça as duas nesta foto: a antiga dá a altura dela, e a nova vale para as próximas."))
-                self.switchCheck.clicked.connect(self.switch_reference)
-                section.addWidget(self.switchCheck)
-            box = QWidget()
-            rows = QVBoxLayout(box)
-            rows.setContentsMargins(0, 0, 0, 0)
-            rows.setSpacing(theme.px(7))
-            section.addWidget(box)
-            self.valueRows[group] = box
-        column.addWidget(self.valuesSection)
-        self.rebuild_value_rows()
+    def function(self, name):
+        return next((f for f in self.functions if f.name == name), None)
 
-    def rebuild_value_rows(self):
-        """Uma linha por medida da fórmula, em cada grupo."""
-        self.valueFields, self.valueButtons = {}, {}
-        for group, box in self.valueRows.items():
-            rows = box.layout()
-            while rows.count():
-                old = rows.takeAt(0).widget()
-                old.hide()
-                old.deleteLater()
-            for variable in self.formula.variables if self.formula else ():
-                key = (group, variable)
-                row = QWidget()
-                line = QVBoxLayout(row)
-                line.setContentsMargins(0, 0, 0, 0)
-                field = QLineEdit()
-                field.setAlignment(Qt.AlignRight)
-                field.setPlaceholderText(tr("sem valor"))
-                field.editingFinished.connect(self.store_values)
-                field.returnPressed.connect(lambda key=key: self.next_value(key))
-                button = self._button(tr("Medir"), lambda key=key: self.toggle_measuring(key),
-                                      tr("Arraste sobre a foto. As medidas que faltam são pedidas em seguida."))
-                button.setCheckable(True)
-                self._row(line, tr("{name} (nova)", name=variable) if group == NEW else variable, field, button)
-                rows.addWidget(row)
-                self.valueFields[key], self.valueButtons[key] = field, button
-
-    # Fórmula em uso
-
-    def fill_formula_choice(self):
-        self.formulaCombo.clear()
-        self.formulaCombo.addItem(tr("Digitadas"), None)
-        for formula in [VICKERS, *self.formulas]:
-            self.formulaCombo.addItem(tr(formula.name) if formula.key else formula.name, formula)
-
-    def update_formula_choice(self):
-        choices = [None, VICKERS, *self.formulas]
-        self.formulaCombo.setCurrentIndex(choices.index(self.formula))
-        self.formulaNote.setVisible(self.formula is not None)
-        if self.formula:
-            self.formulaNote.setText(f"{tr(height_formulas.KINDS[self.formula.kind])} = {self.formula.text}")
-
-    def set_formula(self, formula):
-        """formula None: as alturas passam a ser as digitadas."""
-        if formula == self.formula:
-            return
-        self.store_height()
-        if formula is None and not any(self.heights.get(name) for name in self.names()):
-            # Quem quer ajustar as alturas calculadas parte delas, e não de campos vazios
-            self.heights.update({name: number(value, 6) for name, value in zip(self.names(), self.height_values())
-                                 if value is not None})
-        self.stop_measuring_values()
-        self.formula = formula
-        self.rebuild_value_rows()
-        self.on_heights_changed()
-
-    def open_formula_dialog(self):
-        self.store_height()
-        dialog = FormulaDialog(self.formulas, self.formula, self.unitCombo.currentData(), self)
-        if dialog.exec() == QDialog.Accepted:
-            self.formulas, formula = dialog.result_formulas()
-            self.fill_formula_choice()
-            self.set_formula(formula)
-            self.update_formula_choice()
-
-    # Medidas de cada foto
+    # Valores que o Evaluator pede, além de names() e pixel
 
     def photo_entry(self, name):
-        return self.photo_values.get(name) or {VALUES: {}, NEW: {}, 'switched': False}
+        return self.photo_values.get(name) or {OWN: {}, NEW: {}, 'switched': False}
 
-    def set_value(self, name, key, value):
-        """value None apaga a medida."""
-        group, variable = key
-        entry = self.photo_values.setdefault(name, self.photo_entry(name))
+    def measure(self, measure, photo, group):
+        """(número, unidade) da medida, ou None se ela não foi feita. FormulaError se falta a escala."""
+        value, unit = self.photo_entry(photo)[group].get(measure.name), measure.unit
         if value is None:
-            entry[group].pop(variable, None)
-        else:
-            entry[group][variable] = value
-
-    def value_number(self, name, value):
-        """Medida na unidade das alturas. FormulaError se falta a escala ou a unidade."""
+            return None
         if 'text' in value:
-            return parse_height(value['text'])
-        x, y, unit = self.pixel
-        height_unit = self.unitCombo.currentData()
-        if unit not in METERS:
+            return parse_height(value['text']), unit
+        if not unit:
+            raise FormulaError(tr("Escolha a unidade da medida {name}: ela foi feita sobre a foto.", name=measure.name))
+        if unit == 'px':
+            return self.line_length(photo, value['line']), unit
+        x, y, own = self.pixel
+        if own not in METERS:
             raise FormulaError(tr("Defina a escala da foto: há medidas feitas sobre ela."))
-        if height_unit not in METERS:
-            raise FormulaError(tr("Escolha a unidade das alturas, em Todas as imagens."))
-        x0, y0, x1, y1 = value['line']
-        delta = self.frame(name) @ (x1 - x0, y1 - y0, 0)
-        return float(np.hypot(delta[0] * x, delta[1] * y)) * METERS[unit] / METERS[height_unit]
+        return self.line_length(photo, value['line'], x, y) * METERS[own] / METERS[unit], unit
 
-    def formula_result(self, name, group):
-        """(resultado, aviso) da fórmula com as medidas de um grupo. O resultado é None se não dá para calcular."""
-        found = self.photo_entry(name)[group]
-        missing = [variable for variable in self.formula.variables if variable not in found]
-        if missing:
-            text = tr("Falta medir na indentação nova: {names}") if group == NEW else tr("Falta medir: {names}")
-            return None, text.format(names=", ".join(missing))
-        try:
-            values = {variable: self.value_number(name, found[variable]) for variable in self.formula.variables}
-            result = self.formula.expression(values)
-        except FormulaError as error:
-            return None, str(error)
-        if result <= 0 and self.formula.kind in (REMAINING, REMOVED):
-            return result, tr("O resultado da fórmula não é positivo. Confira as medidas.")
-        if height_formulas.diagonals_differ(self.formula, values):
-            return result, tr("As diagonais diferem mais de 5%. Confira as medidas.")
-        return result, None
+    def measure_pixels(self, name, photo, group):
+        """Comprimento em px da foto atual, ou None se a medida não foi feita sobre a foto."""
+        value = self.photo_entry(photo)[group].get(name)
+        return self.line_length(photo, value['line']) if value and 'line' in value else None
 
-    def compute_formula(self):
-        """(alturas, avisos), um de cada por foto."""
+    def line_length(self, photo, line, x=1.0, y=1.0):
+        x0, y0, x1, y1 = line
+        delta = self.frame(photo) @ (x1 - x0, y1 - y0, 0)
+        return float(np.hypot(delta[0] * x, delta[1] * y))
+
+    def height_unit(self):
+        return self.unitCombo.currentData()
+
+    def heights_for(self, evaluator):
+        if evaluator.registry.height_function:
+            return self.heights_from(evaluator)[0]
+        return [parse_height(self.heights.get(name, "")) for name in evaluator.names]
+
+    def heights_from(self, evaluator):
+        """(alturas, avisos), um de cada por foto, pela função do evaluator."""
+        name, unit = evaluator.registry.height_function, self.height_unit()
+        function = evaluator.registry.functions[name]
         results, references, warnings = [], {}, []
-        for i, name in enumerate(self.names()):
-            result, warning = self.formula_result(name, VALUES)
-            if i == 0 and self.formula.kind == REMOVED:
+
+        def result(i, group):
+            evaluator.fresh()
+            value, warning = evaluator.attempt(name, i, group)
+            if value and value[1]:
+                if value[1] in METERS and unit:
+                    value = value[0] * METERS[value[1]] / METERS[unit], unit
+                elif value[1] in METERS:
+                    return None, tr("Escolha a unidade das alturas, em Todas as imagens.")
+                elif unit:
+                    return None, tr("O resultado está em {a}, e as alturas, em {b}. Mude a unidade da medida ou da função.",
+                                    a=value[1], b=unit)
+            if value is None:
+                return None, warning
+            if value[0] <= 0 and self.height_kind in (REMAINING, REMOVED):
+                return value[0], tr("O resultado da função não é positivo. Confira as medidas.")
+            if height_formulas.is_vickers(function):
+                diagonals = [evaluator.attempt(d, i, group)[0] for d in VICKERS_MEASURES]
+                if all(diagonals) and height_formulas.diagonals_differ(*(d[0] for d in diagonals)):
+                    return value[0], tr("As diagonais diferem mais de 5%. Confira as medidas.")
+            return value[0], None
+
+        for i, photo in enumerate(evaluator.names):
+            value, warning = result(i, OWN)
+            if i == 0 and self.height_kind == REMOVED:
                 warning = None      # A primeira foto é o zero: não há anterior para comparar
-            if self.formula.kind == REMAINING and self.photo_entry(name)['switched']:
-                references[i], other = self.formula_result(name, NEW)
+            if self.height_kind == REMAINING and self.photo_entry(photo)['switched']:
+                references[i], other = result(i, NEW)
                 warning = "\n".join(filter(None, (warning, other))) or None
-            results.append(result)
+            results.append(value)
             warnings.append(warning)
-        found = height_formulas.heights(self.formula.kind, results, references)
-        for i, (result, height) in enumerate(zip(results, found)):
-            if height is None and result is not None:
+        found = height_formulas.heights(self.height_kind, results, references)
+        for i, (value, height) in enumerate(zip(results, found)):
+            if height is None and value is not None:
                 warnings[i] = "\n".join(filter(None, (
                     warnings[i], tr("Sem altura: falta uma medida em uma foto anterior, que liga esta às outras."))))
-        if self.formula.kind == REMAINING:
+        if self.height_kind == REMAINING:
             self.warn_deleted_switches(warnings)
         return found, warnings
 
@@ -212,102 +149,279 @@ class FormulaHeightsMixin:
                           "um salto. Voltar às originais traz a imagem de volta.", name=deleted)
                 warnings[after[0]] = "\n".join(filter(None, (warnings[after[0]], text)))
 
-    def formula_height_values(self):
-        return self.compute_formula()[0]
-
     def add_formula_warnings(self, warnings, values):
-        """Junta aos avisos de altura de cada foto os das medidas, quando há uma fórmula."""
-        if not self.formula or not any(self.photo_values.get(name) for name in self.names()):
+        """Junta aos avisos de altura de cada foto os das medidas, quando há uma função."""
+        if not self.height_function or not any(self.photo_values.get(name) for name in self.names()):
             return warnings
         unusual = height_formulas.unusual_steps(values)
-        for i, own in enumerate(self.compute_formula()[1]):
+        for i, own in enumerate(self.heights_from(self.evaluator())[1]):
             step = tr("A distância até a anterior é muito maior que as outras. Confira.") if i in unusual else None
             warnings[i] = "\n".join(filter(None, (own, warnings[i], step))) or None
         return warnings
 
-    # Campos
+    # Construção da tela
 
-    def value_text(self, name, key):
-        value = self.photo_entry(name)[key[0]].get(key[1])
+    def build_formula_choice(self, section):
+        self.formulaCombo = QComboBox()
+        self.formulaCombo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.formulaCombo.setMinimumContentsLength(8)
+        self.formulaCombo.setToolTip(tr("Alturas digitadas uma a uma, ou o resultado de uma função em cada foto."))
+        self.formulaCombo.activated.connect(lambda _: self.choose_height(self.formulaCombo.currentData()))
+        self.formulaButton = self._button(tr("Funções…"), self.open_function_dialog,
+                                          tr("Cria e edita as contas feitas com as medidas."))
+        self._row(section, tr("Origem"), self.formulaCombo, self.formulaButton)
+        self.formulaNote = self._note(section)
+        self.kindBox = QWidget()
+        rows = QVBoxLayout(self.kindBox)
+        rows.setContentsMargins(0, 0, 0, 0)
+        self.kindCombo = QComboBox()
+        self.kindCombo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.kindCombo.setMinimumContentsLength(10)
+        for i, (kind, text) in enumerate(KINDS.items()):
+            self.kindCombo.addItem(tr(text), kind)
+            self.kindCombo.setItemData(i, tr(KIND_NOTES[kind]), Qt.ToolTipRole)
+        self.kindCombo.activated.connect(lambda _: self.set_height_kind(self.kindCombo.currentData()))
+        self._row(rows, tr("O resultado é"), self.kindCombo)
+        section.addWidget(self.kindBox)
+        self.tableButton = self._button(tr("Tabela de medidas e funções…"), self.open_values_table,
+                                        tr("Todas as medidas e resultados, uma linha por foto. Também exporta em CSV."))
+        section.addWidget(self.tableButton)
+        self.fill_formula_choice()
+
+    # Funções e medidas do projeto
+
+    def change_definitions(self, functions, measures, height_function):
+        """Troca as funções e as medidas do projeto e refaz o que depende delas."""
+        self.stop_measuring_values()
+        self.functions, self.measures, self.height_function = list(functions), list(measures), height_function
+        self.rebuild_registry()
+        self.shown_rows = {}        # A descrição das medidas também pode ter mudado
+        self.fill_formula_choice()
+        self.on_heights_changed()
+
+    def fill_formula_choice(self):
+        """Origens possíveis das alturas: digitar, funções do projeto, da biblioteca e o modelo Vickers."""
+        combo, own = self.formulaCombo, {f.name for f in self.functions}
+        combo.clear()
+        combo.addItem(tr("Digitadas"), TYPED)
+        for function in self.functions:
+            if function.type == PHOTO and not function.arguments:
+                combo.addItem(function.name, function.name)
+                combo.setItemData(combo.count() - 1, function.description or None, Qt.ToolTipRole)
+        if not any(height_formulas.is_vickers(f) for f in self.functions):
+            combo.addItem(tr("Vickers (modelo)"), VICKERS)
+        for function in function_library.load():
+            if function.type == PHOTO and not function.arguments and function.name not in own:
+                combo.addItem(tr("{name} (biblioteca)", name=function.name), LIBRARY + function.name)
+                combo.setItemData(combo.count() - 1, function.description or None, Qt.ToolTipRole)
+
+    def update_formula_choice(self):
+        self.formulaCombo.setCurrentIndex(max(0, self.formulaCombo.findData(self.height_function or TYPED)))
+        self.kindCombo.setCurrentIndex(self.kindCombo.findData(self.height_kind))
+        self.kindBox.setVisible(self.height_function is not None)
+        self.formulaNote.setVisible(self.height_function is not None)
+        if self.height_function:
+            function = self.function(self.height_function)
+            lines = [line for line in function.text.splitlines() if line.strip() and not line.strip().startswith('#')]
+            text = lines[-1].strip() if lines else ""
+            self.formulaNote.setText(self.registry.errors.get(function.name) or
+                                     (text if text.startswith(f"{function.name} =") else f"{function.name} = {text}"))
+
+    def choose_height(self, choice):
+        """choice: um dado de formulaCombo."""
+        if choice == VICKERS:
+            self.use_vickers()
+        elif choice.startswith(LIBRARY):
+            self.use_library_function(choice[len(LIBRARY):])
+        else:
+            self.set_height_function(choice or None)
+        self.update_formula_choice()
+
+    def use_vickers(self):
+        """Cria a função do modelo, que depois pode ser mudada como qualquer outra."""
+        taken = [name for name in VICKERS_MEASURES if self.function(name)]
+        if taken:
+            self.message.emit(tr("O modelo usa a medida {name}, mas já existe uma função com esse nome.", name=taken[0]))
+            return
+        name = height_formulas.free_name("prof", {f.name for f in self.functions} | {m.name for m in self.measures})
+        function = Function(name, VICKERS_TEXT, description=tr("Profundidade da indentação Vickers: diagonal média / 7"))
+        self.add_functions([function], VICKERS_MEASURES)
+        self.height_kind = REMAINING
+        self.set_height_function(name)
+
+    def use_library_function(self, name):
+        """Copia a função e as que ela usa para o projeto, e cria as medidas que faltam."""
+        found = with_dependencies(name, self.functions, function_library.load())
+        if any(f.name == name for f in found):
+            registry = Registry([*self.functions, *found], self.measures)
+            self.add_functions(found, [n for f in found for n in registry.unknown(f.name)])
+            self.set_height_function(name)
+
+    def add_functions(self, functions, measures):
+        """measures: nomes de que as funções precisam. Os que já existem ficam como estão."""
+        known = {m.name for m in self.measures}
+        new = [name for name in dict.fromkeys(measures) if name not in known]
+        self.change_definitions([*self.functions, *functions], [*self.measures, *map(Measure, new)], self.height_function)
+        if new:
+            self.message.emit(tr("Medidas criadas: {names}", names=", ".join(new)))
+
+    def set_height_function(self, name):
+        """name None: as alturas passam a ser as digitadas."""
+        if name == self.height_function:
+            return
+        if name:
+            error = Registry(self.functions, self.measures, name).errors.get(name)
+            if error and not self.registry.errors.get(name):    # Só dá erro por definir a altura
+                self.message.emit(error)
+                return
+        self.store_height()
+        if name is None:
+            if not any(self.heights.get(photo) for photo in self.names()):
+                # Quem quer ajustar as alturas calculadas parte delas, e não de campos vazios
+                self.heights.update({photo: number(value, 6) for photo, value in zip(self.names(), self.height_values())
+                                     if value is not None})
+            elif self.unit_adopted:     # A unidade da função não diz nada sobre o que tinha sido digitado
+                self.set_height_unit("")
+            self.unit_adopted = False
+        self.change_definitions(self.functions, self.measures, name)
+
+    def set_height_kind(self, kind):
+        self.store_height()
+        self.height_kind = kind
+        self.on_heights_changed()
+
+    def set_height_unit(self, unit):
+        self.unitCombo.blockSignals(True)
+        self.unitCombo.setCurrentIndex(self.unitCombo.findData(unit))
+        self.unitCombo.blockSignals(False)
+
+    def adopt_unit(self):
+        """Com a unidade das alturas por definir, vale a do resultado da função."""
+        if not self.height_function or self.height_unit():
+            return
+        evaluator = self.evaluator()
+        for i in range(len(evaluator.names)):
+            evaluator.fresh()
+            value, _ = evaluator.attempt(self.height_function, i)
+            if value and value[1] in METERS:
+                self.set_height_unit(value[1])
+                self.unit_adopted = True
+                return
+
+    def open_function_dialog(self):
+        self.store_height()
+        dialog = FunctionDialog(self, self.window())
+        if dialog.exec() == QDialog.Accepted:
+            if dialog.height_function is None:
+                self.set_height_function(None)      # Antes de a função sair, para as alturas virarem digitadas
+            for old, new in dialog.renamed:
+                self.values = [v.renamed(old, new) for v in self.values]
+            self.change_definitions(dialog.project, dialog.measures, dialog.height_function)
+
+    def open_values_table(self):
+        self.store_height()
+        ValuesTable(self, self.window()).exec()
+
+    # Definição das medidas
+
+    def taken_names(self):
+        return {m.name for m in self.measures} | {f.name for f in self.functions}
+
+    def edit_measure(self, name):
+        self.store_values()
+        current = self.registry.measures[name]
+        dialog = MeasureDialog(self.taken_names() - {name}, current, self.window())
+        if dialog.exec() != QDialog.Accepted:
+            return
+        if dialog.deleted:
+            self.delete_measure(name)
+        else:
+            self.change_measure(name, dialog.measure())
+
+    def change_measure(self, name, new):
+        """Troca a definição. As funções e os valores acompanham o nome."""
+        for entry in self.photo_values.values():
+            for group in (OWN, NEW):
+                if name in entry[group]:
+                    entry[group] = {new.name if n == name else n: value for n, value in entry[group].items()}
+        functions = [replace(f, text=rename(f.text, f.arguments, name, new.name)) for f in self.functions]
+        self.values = [v.renamed(name, new.name) for v in self.values]
+        self.change_definitions(functions, [new if m.name == name else m for m in self.measures], self.height_function)
+
+    def delete_measure(self, name):
+        users = [f.name for f in self.functions if any(r.name == name for r in self.registry.references(f.name))]
+        users += [v.name for v in self.values if name in self.registry.value_measures(v)]
+        count = sum(name in entry[OWN] or name in entry[NEW] for entry in self.photo_values.values())
+        if users or count:
+            text = tr("Apagar a medida {name} e os valores dela em {n} fotos?", name=name, n=count)
+            if users:
+                text += "\n\n" + tr("Estas funções e valores usam a medida e vão parar de funcionar: {names}", names=", ".join(users))
+            if QMessageBox.question(self, tr("Apagar medida"), text, QMessageBox.Yes | QMessageBox.Cancel,
+                                    QMessageBox.Cancel) != QMessageBox.Yes:
+                return
+        for entry in self.photo_values.values():
+            entry[OWN].pop(name, None)
+            entry[NEW].pop(name, None)
+        self.change_definitions(self.functions, [m for m in self.measures if m.name != name], self.height_function)
+
+    # Campos da foto
+
+    def set_value(self, name, key, value):
+        """value None apaga a medida."""
+        group, variable = key
+        entry = self.photo_values.setdefault(name, self.photo_entry(name))
         if value is None:
-            return ""
-        if 'text' in value:
-            return value['text']
-        try:
-            return significant(self.value_number(name, value))
-        except FormulaError:
-            return tr("medida na foto")
+            entry[group].pop(variable, None)
+        else:
+            entry[group][variable] = value
+
+    def height_measures(self):
+        """Medidas que a função da altura usa da própria foto."""
+        names = self.registry.own_measures(self.height_function) if self.height_function else []
+        return [self.registry.measures[name] for name in names]
 
     def update_values_section(self):
         name = self.current_name()
-        self.heightEdit.setReadOnly(self.formula is not None)
-        self.heightEdit.setToolTip(tr("Calculada das medidas abaixo.") if self.formula else
-                                   tr("Enter grava e passa para a próxima imagem."))
-        self.valuesSection.setVisible(self.formula is not None and name is not None)
-        if not self.formula or name is None:
-            return
-        entry = self.photo_entry(name)
-        # A troca só existe quando o resultado é relativo a uma marca que vai sumindo
-        self.switchCheck.setVisible(self.formula.kind == REMAINING)
-        self.switchCheck.setChecked(entry['switched'])
-        self.valueRows[NEW].setVisible(self.formula.kind == REMAINING and entry['switched'])
-        first = self.formula.kind == REMOVED and self.layer_panel.row() == 0
-        unit = self.unitCombo.currentData()
-        self.valuesNote.setText(
-            tr("Esta é a primeira foto, com altura 0. As medidas começam na segunda.") if first else
-            tr("Valores em {unit}.", unit=unit) if unit else tr("Valores na unidade das alturas, ainda não definida."))
-        for key, field in self.valueFields.items():
-            text = self.value_text(name, key)
-            field.setProperty('name', name)
-            field.setProperty('shown', text)
-            field.setEnabled(not first)
-            self.valueButtons[key].setEnabled(not first)
-            self.valueButtons[key].setChecked(key == self.target)
-            if field.text() != text:
-                field.setText(text)
+        self.heightEdit.setReadOnly(self.height_function is not None)
+        self.heightEdit.setToolTip(
+            tr("Calculada pela função {name}.", name=self.height_function) if self.height_function else
+            tr("Enter grava e passa para a próxima imagem."))
+        self.update_values_page()
+        if name is None:
+            self.update_measure_rows()
+            self.switchCheck.hide()
+            self.valuesNote.setText(tr("Nenhuma medida. Use Medir e arraste sobre a foto."))
+            self.valuesNote.show()
+        else:
+            self.update_measure_section(name)
 
-    def store_values(self):
-        """Grava os campos editados. Cada campo pertence à foto em sua propriedade name."""
-        changed, valid = False, True
-        for key, field in self.valueFields.items():
-            name, text = field.property('name'), field.text().strip()
-            # Comparar com o texto mostrado evita trocar uma medida feita na foto pelo seu valor arredondado
-            if not name or text == field.property('shown'):
-                continue
-            try:
-                parse_height(text)
-            except ValueError:
-                self.message.emit(tr("“{text}” não é um número. A medida não foi alterada.", text=text))
-                field.setText(field.property('shown'))
-                valid = False
-                continue
-            self.set_value(name, key, {'text': text} if text else None)
-            field.setProperty('shown', text)
-            changed = True
-        if changed:
-            self.on_heights_changed()
-        return valid
-
-    def visible_keys(self):
-        """Medidas pedidas na foto atual, na ordem da tela."""
-        entry = self.photo_entry(self.current_name())
-        return [key for key in self.valueFields
-                if key[0] == VALUES or (self.formula.kind == REMAINING and entry['switched'])]
+    def needed_keys(self):
+        """Medidas de que esta foto precisa, para a altura e para os valores dela."""
+        used = {m.name for m in self.height_measures()}
+        for value in self.photo_values_shown(self.current_name()):
+            used.update(self.registry.value_measures(value))
+        keys = [(OWN, m.name) for m in self.measures if m.name in used]
+        if self.height_function and self.height_kind == REMAINING and self.photo_entry(self.current_name())['switched']:
+            keys += [(NEW, m.name) for m in self.height_measures()]
+        return keys
 
     def next_value(self, key):
         """Enter: grava e vai para o próximo campo, ou para a próxima foto depois do último."""
         if not self.store_values():
             return
-        keys = self.visible_keys()
+        keys = [k for k in self.needed_keys() if k in self.valueFields]
+        if key not in keys:     # Uma medida só desta foto
+            return
         position = keys.index(key) + 1
         if position == len(keys):
             if self.layer_panel.row() + 1 == self.imageList.count():
                 return
             self.imageList.setCurrentRow(self.layer_panel.row() + 1)
             position = 0
-        field = self.valueFields[keys[position]]
-        field.setFocus()
-        field.selectAll()
+        field = self.valueFields.get(keys[position])
+        if field:
+            field.setFocus()
+            field.selectAll()
 
     def switch_reference(self, checked):
         name = self.current_name()
@@ -328,7 +442,7 @@ class FormulaHeightsMixin:
     def start_measuring_value(self, key):
         self.store_values()
         self.set_tool(MEASURE)
-        self.target, self.measuring = key, True
+        self.target, self.measuring = key, key in self.needed_keys()
         self.update_values_section()
 
     def stop_measuring_values(self):
@@ -337,86 +451,128 @@ class FormulaHeightsMixin:
         for button in self.valueButtons.values():
             button.setChecked(False)
 
-    def missing_key(self):
-        entry = self.photo_entry(self.current_name())
-        return next((key for key in self.visible_keys() if key[1] not in entry[key[0]]), None)
-
     def continue_measuring_values(self):
         """Pede a próxima medida que falta nesta foto, ou espera a próxima foto."""
-        if not self.measuring or not self.formula or self.current_name() is None:
+        if not self.measuring or self.current_name() is None:
             return
-        key = self.missing_key()
-        if key and self.valueFields[key].isEnabled():
-            self.start_measuring_value(key)
+        entry = self.photo_entry(self.current_name())
+        missing = next((key for key in self.needed_keys()
+                        if key[1] not in entry[key[0]] and self.registry.measures[key[1]].unit), None)
+        if missing:
+            self.start_measuring_value(missing)
         else:
             self.set_tool(SELECT)
             self.measuring = True
 
     def store_measured_value(self, line):
-        name, unit = self.current_name(), self.pixel[2]
-        typed = any('text' in value for photo in self.names() for group in (VALUES, NEW)
-                    for value in self.photo_entry(photo)[group].values())
-        if unit in METERS and not self.unitCombo.currentData() and not typed:
-            # Sem nada digitado, a unidade da foto serve. Com algo digitado, só o usuário sabe qual é
-            self.unitCombo.blockSignals(True)
-            self.unitCombo.setCurrentIndex(self.unitCombo.findData(unit))
-            self.unitCombo.blockSignals(False)
-        self.set_value(name, self.target, {'line': line})
+        self.set_value(self.current_name(), self.target, {'line': line})
         self.on_heights_changed()
-        self.continue_measuring_values()
+        if self.measuring:
+            self.continue_measuring_values()
+        else:
+            self.set_tool(SELECT)
 
     def value_lines(self):
         """[(ponto, ponto, texto)] das medidas com nome feitas sobre a foto mostrada."""
         name = self.current_name()
-        if not self.formula or name is None:
+        if name is None:
             return []
-        found = []
-        for group, variable in self.visible_keys():
-            value = self.photo_entry(name)[group].get(variable)
-            if value and 'line' in value:
+        found, entry = [], self.photo_entry(name)
+        for group, variable, value in [(group, *item) for group in (OWN, NEW) for item in entry[group].items()]:
+            if 'line' in value and variable in self.registry.measures and (group == OWN or entry['switched']):
                 (a, b), = self.lines_on_photo([value['line']])
-                label = tr("{name} (nova)", name=variable) if group == NEW else variable
-                found.append((a, b, f"{label}: {self.format_line(a, b)}"))
+                label = tr("{name}, nova", name=variable) if group == NEW else variable
+                try:
+                    text = shown(self.measure(self.registry.measures[variable], name, group))
+                except FormulaError:
+                    text = self.format_line(a, b)
+                found.append((a, b, f"{label}: {text}"))
         return found
 
-    # Arquivos
+    # Tabela e arquivos
 
-    def with_formula_columns(self, rows):
-        """(linhas, cabeçalho) do CSV de alturas, com as medidas depois da altura."""
-        header = ["Arquivo", "Valor"]
-        if not self.formula:
-            return rows, header
-        keys = [key for key in self.valueFields if key[0] == VALUES or self.formula.kind == REMAINING]
-        header += [f"{variable} (nova)" if group == NEW else variable for group, variable in keys]
-        extended = []
-        for name, height in rows:
-            entry, columns = self.photo_entry(name), []
-            for group, variable in keys:
-                value = entry[group].get(variable) if group == VALUES or entry['switched'] else None
+    def table_columns(self):
+        """[(chave, título)]: medidas, funções e valores globais. A chave é (grupo, medida), o nome da função ou o Value."""
+        columns = [((OWN, m.name), f"{m.name} ({m.unit})" if m.unit else m.name) for m in self.measures]
+        if self.height_function and any(self.photo_entry(name)['switched'] for name in self.names()):
+            columns += [((NEW, m.name), tr("{name}, nova", name=f"{m.name} ({m.unit})" if m.unit else m.name))
+                        for m in self.height_measures()]
+        columns += [(f.name, f.name) for f in self.functions if f.type == PHOTO and not f.arguments]
+        return columns + [(v, v.name) for v in self.values if v.photo is None]
+
+    def table_cell(self, evaluator, row, key):
+        """((número, unidade) ou None, motivo ou None)"""
+        evaluator.fresh()
+        if isinstance(key, str):
+            return evaluator.attempt(key, row)
+        if isinstance(key, Value):
+            return evaluator.attempt_value(key, row)
+        group, name = key
+        photo = evaluator.names[row]
+        if group == NEW and not self.photo_entry(photo)['switched'] or name not in self.photo_entry(photo)[group]:
+            return None, None
+        return evaluator.attempt(name, row, group)
+
+    def project_results(self):
+        """[(função, (número, unidade) ou None, motivo, {all.x: (fotos usadas, total)})] das funções sem foto."""
+        evaluator, found = self.evaluator(), []
+        for function in self.functions:
+            if function.type != PHOTO and not function.arguments:
                 try:
-                    columns.append("" if value is None else self.value_number(name, value))
-                except FormulaError:
-                    columns.append("")
-            extended.append((name, height, *columns))
-        return extended, header
+                    found.append((function, evaluator.result(function.name), None, dict(evaluator.partial)))
+                except FormulaError as error:
+                    found.append((function, None, str(error), {}))
+        return found
 
-    def get_formula_state(self):
+    def csv_table(self):
+        """(linhas, cabeçalho) do CSV: a altura vem primeiro, para o arquivo poder ser importado."""
+        evaluator, columns = self.evaluator(), self.table_columns()
+        rows, units = [], {}
+        for i, (photo, height) in enumerate(zip(evaluator.names, self.height_values())):
+            row = [photo, "" if height is None else height]
+            for key, _ in columns:
+                value, _ = self.table_cell(evaluator, i, key)
+                row.append("" if value is None else value[0])
+                if value:
+                    units.setdefault(key, set()).add(value[1])
+            rows.append(row)
+        header = ["Arquivo", "Valor"]
+        for key, title in columns:
+            unit = units.get(key, set())
+            header.append(f"{title} ({min(unit)})" if not isinstance(key, tuple) and len(unit) == 1 and unit != {""} else title)
+        if columns or self.functions:
+            for function, value, _, _ in self.project_results():
+                # O nome na primeira coluna não é de uma foto: a importação de alturas passa por ele
+                rows.append([f"{function.name} ({value[1]})" if value and value[1] else function.name, value[0] if value else ""])
+        else:
+            rows = [row for row in rows if row[1] != ""]
+        return rows, header
+
+    def get_function_state(self):
         return {
-            'used': None if self.formula is None else self.formula.key or self.formula.name,
-            'builtin': bool(self.formula and self.formula.key),
-            'saved': [{'name': f.name, 'text': f.text, 'kind': f.kind} for f in self.formulas],
-            'photos': {name: {VALUES: dict(entry[VALUES]), NEW: dict(entry[NEW]), 'switched': entry['switched']}
+            'height': self.height_function, 'kind': self.height_kind,
+            'functions': [f.as_dict() for f in self.functions],
+            'measures': [dict(vars(m)) for m in self.measures],
+            'results': [v.as_dict() for v in self.values],
+            'photos': {name: {OWN: dict(entry[OWN]), NEW: dict(entry[NEW]), 'switched': entry['switched']}
                        for name, entry in self.photo_values.items()},
         }
 
-    def set_formula_state(self, state):
-        """state None: projeto de antes das fórmulas."""
-        state = state or {'used': None, 'builtin': False, 'saved': [], 'photos': {}}
+    def set_function_state(self, depth):
+        """depth: o estado das alturas de um projeto. Os mais antigos não têm funções, ou têm só fórmulas de altura."""
+        state = depth.get('functions')
+        if state is None and depth.get('formula'):
+            state = height_formulas.upgrade(depth['formula'], depth['height_unit'])
+        state = state or {'height': None, 'kind': REMAINING, 'functions': [], 'measures': [], 'photos': {}}
         self.stop_measuring_values()
-        self.formulas = [Formula(f['name'], f['text'], f['kind']) for f in state['saved']]
-        self.photo_values = {name: {VALUES: dict(entry[VALUES]), NEW: dict(entry[NEW]), 'switched': entry['switched']}
+        self.unit_adopted = False
+        self.functions = [Function.from_dict(f) for f in state['functions']]
+        self.measures = [Measure.from_dict(m) for m in state['measures']]
+        self.values = [Value.from_dict(v) for v in state.get('results', ())]     # Os projetos de antes da aba não têm
+        self.height_function = state['height'] if self.function(state['height']) else None
+        self.height_kind = state['kind']
+        self.photo_values = {name: {OWN: dict(entry[OWN]), NEW: dict(entry[NEW]), 'switched': entry['switched']}
                              for name, entry in state['photos'].items()}
-        self.formula = VICKERS if state['builtin'] else next(
-            (f for f in self.formulas if f.name == state['used']), None)
+        self.rebuild_registry()
         self.fill_formula_choice()
-        self.rebuild_value_rows()
+        self.shown_rows = {}
