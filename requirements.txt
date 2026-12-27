@@ -7,4 +7,5 @@ scipy>=1.17,<1.19
 opencv-python-headless==5.1.0.95
 pillow==13.0.0
 superqt==0.9.2
+python-docx==1.2.0      # Só para exportar o relatório em Word
 PySide6-Essentials==6.11.3
