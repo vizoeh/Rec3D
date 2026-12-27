@@ -5,6 +5,7 @@ As fotos de trabalho ficam na memória: um tratamento usa a versão que o anteri
 gerar, sem reler o disco, e a gravação acontece em segundo plano. Quem lê o arquivo sem passar
 por aqui (salvar o projeto, copiar) precisa chamar flush() antes.
 """
+import re
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -21,10 +22,16 @@ MEMORY_LIMIT = 1024 ** 3        # Bytes de fotos guardadas; acima disso, as mais
 WORKERS = 4                     # O OpenCV libera o Python enquanto lê, grava e trata
 
 # Mantém 16 bits e 1 canal quando o arquivo tem; descarta a transparência
-_READ_FLAGS = cv2.IMREAD_ANYCOLOR | cv2.IMREAD_ANYDEPTH | cv2.IMREAD_IGNORE_ORIENTATION
+READ_FLAGS = cv2.IMREAD_ANYCOLOR | cv2.IMREAD_ANYDEPTH | cv2.IMREAD_IGNORE_ORIENTATION
 
 
 _order = {}     # Nome da foto -> posição, quando a ordem escolhida não é a dos nomes
+
+
+def natural_key(name):
+    """Para ordenar nomes como o Explorador de Arquivos: os números pelo valor, 2 antes de 10."""
+    parts = re.split(r'([0-9]+)', Path(name).stem.casefold())
+    return [int(part) if i % 2 else part for i, part in enumerate(parts)], str(name)
 
 
 def set_order(names):
@@ -37,7 +44,7 @@ def list_photos(folder):
     """As fotos da pasta, na ordem escolhida. Uma que não está nela vai para o fim."""
     order, last = _order, len(_order)
     return sorted((f for f in Path(folder).iterdir() if f.suffix.lower() in VALID_EXTENSIONS),
-                  key=lambda f: (order.get(f.name, last), f))
+                  key=lambda f: (order.get(f.name, last), natural_key(f.name)))
 
 
 def bit_depth(peak):
@@ -64,10 +71,11 @@ def to_uint8(image, bits=None):
     return ((image - low) * (255 / max(image.max() - low, 1e-12))).round().astype(np.uint8)
 
 
-def _decode(path):
+def decode(path):
+    """Lê o arquivo do disco. ValueError se o OpenCV não consegue."""
     # No Windows, cv2.imread não abre caminhos com acento; ler os bytes à parte resolve
     data = np.fromfile(str(path), np.uint8)
-    image = cv2.imdecode(data, _READ_FLAGS) if data.size else None
+    image = cv2.imdecode(data, READ_FLAGS) if data.size else None
     if image is None:
         raise ValueError(tr("Não foi possível ler a imagem {name}", name=Path(path).name))
     return image
@@ -139,7 +147,7 @@ class PhotoStore:
                 self._entries.move_to_end(str(path))
                 return entry.image
         disk = _disk_stamp(path)
-        image = _decode(path)
+        image = decode(path)
         image.flags.writeable = False
         with self._changed:
             entry = self._valid(path)
