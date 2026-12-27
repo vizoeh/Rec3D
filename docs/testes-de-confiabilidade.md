@@ -8,6 +8,7 @@ O Rec3D foi testado com materiais de resultado conhecido: formas com volume dado
 | Tomografia do NIST e núcleos celulares | **Simulado** por outros grupos e público, com gabarito |
 | Moedas | Foto **real** e pública, sem relação com seccionamento serial |
 | Movimentos do alinhamento | Fotos **reais** de metalografia do laboratório, movidas por software |
+| Comparação com o Fiji | Tomografia do NIST e seccionamento, **simulados**, e 10 fotos **reais** de Maraging do laboratório |
 
 Nenhum teste usa uma amostra real de porosidade conhecida: ainda não há uma.
 
@@ -64,6 +65,32 @@ O erro é relativo: -2,9% leva 1,82% a 1,76%. O valor real ficou dentro do inter
 ![Erro em cada etapa](imagens-confiabilidade/12-seccionamento-erro.png)
 
 O material é mais limpo que um real: não tem riscos, bordas arredondadas pelo polimento, manchas nem resina.
+
+## Comparação com o Fiji
+
+O Fiji é o programa livre mais usado para medir imagens em ciência. As mesmas fotos, com o mesmo limiar e o mesmo tamanho mínimo, foram medidas nos dois: ImageJ 1.54g, com o 3D Objects Counter 2.0.1.
+
+| Fotos | Objetos no Rec3D | Objetos no Fiji | Voxels no Rec3D | Voxels no Fiji |
+|---|---|---|---|---|
+| Tomografia simulada do NIST, 240 fatias | 96 | 96 | 8 492 393 | 8 492 393 |
+| Seccionamento simulado, 15 fotos | 154 | 154 | 1 275 951 | 1 275 951 |
+| Maraging, 10 fotos reais | 54 | 54 | 120 176 | 120 176 |
+
+- **Os 304 objetos têm o mesmo tamanho nos dois programas**, um a um, e a área escura de cada foto também é igual.
+- **O centro é igual em 294.** Os outros 10 são objetos enormes, como o ar em volta da peça, e diferem em até 1 px. A causa é o Fiji somar as posições com 32 bits: a mesma soma, feita à parte, repete os números dele nos quatro maiores, e o scipy dá os do Rec3D.
+- **Com passos desiguais, o Rec3D erra menos.** O Fiji aceita uma só espessura para a pilha inteira. Maior erro no volume em 6 sorteios de 30 fotos, com passos variando até 60%:
+
+| Forma | Rec3D, em Média central | Fiji, com o passo médio |
+|---|---|---|
+| Esfera | 0,4% | 8,0% |
+| Elipsoide inclinado | 0,6% | 10,1% |
+| Anel (toro) | 0,4% | 7,1% |
+| Cilindro inclinado | 0,6% | 10,9% |
+| Cone | 5,5% | 15,9% |
+
+![Rec3D e Fiji](imagens-confiabilidade/13-fiji.png)
+
+Essa vantagem é contra o uso direto do Fiji: quem soma as áreas foto a foto em uma planilha, com a espessura de cada uma, chega à mesma conta do Rec3D. A comparação foi sem excluir as indentações. Concordar com o Fiji mostra que a contagem está certa, não que o limiar ou as fotos estejam.
 
 ## Trincas e falta de fusão, simuladas
 
@@ -178,6 +205,7 @@ python -m pytest tests/test_known_results.py tests/test_known_defects.py tests/t
 python benchmarks/reliability_study.py
 python benchmarks/defects_study.py
 python benchmarks/sectioning_study.py
+python benchmarks/fiji_comparison.py PASTA_DO_FIJI PASTA_NIST fiji.npz
 python benchmarks/public_data_study.py PASTA nist
 python benchmarks/public_data_study.py PASTA celulas
 python benchmarks/reliability_figures.py PASTA_NIST PASTA_CELULAS docs/imagens-confiabilidade
@@ -196,6 +224,8 @@ python benchmarks/reliability_figures.py PASTA_NIST PASTA_CELULAS docs/imagens-c
 
 ## Fontes dos dados
 
+- Fiji: J. Schindelin e outros, *Fiji: an open-source platform for biological-image analysis*, Nature Methods 9, 676-682, 2012, https://doi.org/10.1038/nmeth.2019.
+- 3D Objects Counter: S. Bolte e F.P. Cordelières, *A guided tour into subcellular colocalization analysis in light microscopy*, Journal of Microscopy 224, 213-232, 2006, https://doi.org/10.1111/j.1365-2818.2006.01706.x.
 - F.H. Kim, A.L. Pintar, J.-H.J. Scott e E.J. Garboczi, *Simulated X-ray computed tomography (XCT) and ground truth images of cylindrical sample with randomly distributed spherical pores*, NIST, 2023, https://doi.org/10.18434/mds2-2846. Licença: https://www.nist.gov/open/license.
 - Conjunto BBBC024v1: D. Svoboda, M. Kozubek e S. Stejskal, *Generation of Digital Phantoms of Cell Nuclei and Simulation of Image Formation in 3D Image Cytometry*, Cytometry Part A 75A, 494-509, 2009. Broad Bioimage Benchmark Collection, https://bbbc.broadinstitute.org/BBBC024, licença CC BY 3.0.
 - Foto das moedas: exemplo `coins` do scikit-image, https://scikit-image.org.

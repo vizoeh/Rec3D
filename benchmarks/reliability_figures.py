@@ -4,7 +4,8 @@ Figuras dos testes de confiabilidade, feitas com os mesmos dados e as mesmas med
 Uso: python benchmarks/reliability_figures.py PASTA_NIST PASTA_CELULAS SAIDA [figura ...]
 
 As duas pastas são as de public_data_study.py. A do NIST precisa ter também resultado.md, com o que
-aquele estudo escreveu, e secoes.npz, gravado por sectioning_study.py. Precisa de matplotlib, pyvista
+aquele estudo escreveu, secoes.npz, gravado por sectioning_study.py, e fiji.npz, gravado por
+fiji_comparison.py. Precisa de matplotlib, pyvista
 e scikit-image.
 """
 import sys
@@ -396,10 +397,56 @@ def sectioning_error(folder):
     return figure
 
 
+def fiji(folder):
+    """Os mesmos objetos nos dois programas, e o volume com passos desiguais."""
+    found = np.load(folder / 'fiji.npz', allow_pickle=True)['found'].item()
+    figure, axes = plt.subplots(1, 2, figsize=(13, 5.9), width_ratios=(1, 1.15))
+    figure.subplots_adjust(left=0.07, right=0.97, bottom=0.21, top=0.74, wspace=0.42)
+    figure.text(0.03, 0.955, "Rec3D e Fiji acham os mesmos objetos; com passos desiguais, o Rec3D erra menos", fontsize=16, fontweight='bold', va='top')
+    left, right = axes
+    left.plot([10, 1e7], [10, 1e7], color=SOFT, lw=1)
+    sets = (('nist', AQUA, "NIST, simulado"), ('seccionamento', YELLOW, "Seccionamento, simulado"),
+            ('real', '#6a4ce2', "Metalografia, real"))
+    sets = [s for s in sets if s[0] in found]
+    total = 0
+    for name, color, _ in sets:
+        ours, theirs = (np.sort(found[name][k][:, 0]) for k in ('ours', 'theirs'))
+        left.scatter(ours, theirs, s=50, color=color, edgecolor=SURFACE, lw=.8, zorder=3)
+        total += len(ours)
+    left.set(xscale='log', yscale='log', xlim=(10, 1e7), ylim=(10, 1e7), xlabel="Voxels no Rec3D", ylabel="Voxels no Fiji")
+    left.set_title(f"Tamanho dos {total} objetos: iguais nos dois", loc='left', fontsize=12, color=SOFT)
+    left.minorticks_off()
+    figure.legend([Line2D([], [], color=c, marker='o', ls='', ms=8) for _, c, _ in sets], [t for *_, t in sets], loc='upper left',
+                  bbox_to_anchor=(0.022, 0.885), ncol=3, frameon=False, fontsize=11, columnspacing=1.2, handletextpad=.2)
+    for k, (name, make) in enumerate(SHAPES.items()):
+        exact = make().volume
+        for shift, key, color in ((-.17, 'volume', BLUE), (.17, 'fiji_volume', ORANGE)):
+            errors = [100 * (found[n][key] / exact - 1) for n in found if n.startswith(f'forma {name} ')]
+            right.scatter(errors, np.full(len(errors), k + shift), s=50, color=color, alpha=.75, edgecolor=SURFACE, lw=.8, zorder=3)
+    right.set_yticks(range(len(SHAPES)), [n.capitalize() for n in SHAPES])
+    right.tick_params(axis='y', labelcolor=INK)
+    right.invert_yaxis()
+    right.axvline(0, color=SOFT, lw=1)
+    right.xaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.0f}%".replace('-', '−')))
+    right.set_xlabel("Erro no volume")
+    right.set_title("Formas exatas, 30 fotos com passos desiguais", loc='left', fontsize=12, color=SOFT)
+    figure.legend([Line2D([], [], color=c, marker='o', ls='', ms=8) for c in (BLUE, ORANGE)],
+                 ["Rec3D: espessura de cada foto", "Fiji: passo médio"], loc='upper left', bbox_to_anchor=(0.56, 0.885), ncol=2,
+                  frameon=False, fontsize=11, columnspacing=1.2, handletextpad=.2)
+    for ax, axis in ((left, 'both'), (right, 'x')):
+        ax.grid(axis=axis, color=GRID, lw=0.8)
+        ax.set_axisbelow(True)
+        ax.spines[:].set_visible(False)
+        ax.tick_params(length=0)
+    figure.text(0.03, 0.03, "ImageJ 1.54g (Fiji), 3D Objects Counter 2.0.1, mesmo limiar e mesmo tamanho mínimo. À direita, 6 sorteios de passos por forma, material simulado.",
+                fontsize=10, color=SOFT)
+    return figure
+
+
 FIGURES = {'1-nist-poros': (nist_photo, 0), '2-nist-erro-por-tamanho': (nist_error, 0), '3-formas-exatas': (shapes, None),
            '4-alinhamento-inclinacao': (tilt, None), '5-moedas': (coins, None), '6-celulas': (cells, 1), '7-filtros': (treatments, None),
            '8-trincas': (cracks_3d, None), '9-trincas-abertura': (cracks_chart, None), '10-falta-de-fusao': (fusion_3d, None),
-           '11-seccionamento': (sectioning_steps, None), '12-seccionamento-erro': (sectioning_error, 0)}
+           '11-seccionamento': (sectioning_steps, None), '12-seccionamento-erro': (sectioning_error, 0), '13-fiji': (fiji, 0)}
 
 if __name__ == '__main__':
     folders, out = [Path(p) for p in sys.argv[1:3]], Path(sys.argv[3])
